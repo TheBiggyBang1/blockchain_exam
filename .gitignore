@@ -1,0 +1,11 @@
+# Node data: private RSA keys + local blockchain copies. Never commit these.
+node_data_*/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Temporary files written by the app
+*.tmp

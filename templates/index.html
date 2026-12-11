@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blockchain Voting Node</title>
+<style>
+  :root {
+    --bg: #f3f5fa; --card: #fff; --ink: #1c2333; --muted: #697386; --line: #e2e6ee;
+    --accent: #3b5bdb; --ok: #1e8e4f; --bad: #c92a2a; --warn: #b86e00;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
+  header { background: #151b2e; color: #fff; padding: 16px 28px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 19px; font-weight: 650; }
+  header .id { font-family: var(--mono); font-size: 13px; opacity: .75; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+  .badge.leader { background: #ffd43b; color: #3d2e00; }
+  .badge.follower { background: #a5d8ff; color: #0b2c4a; }
+  main { max-width: 1240px; margin: 0 auto; padding: 22px; display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+  .wide { grid-column: 1 / -1; }
+  .banner { grid-column: 1 / -1; padding: 12px 16px; border-radius: 10px; font-size: 14px; display: none; }
+  .banner.show { display: block; }
+  .banner.bad { background: #fff0f0; border: 1px solid #ffc9c9; color: #8f1d1d; }
+  .banner.warn { background: #fff6e5; border: 1px solid #ffd8a8; color: #7a4a00; }
+  label.field { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  input[type=text] { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  input[type=text]:focus { outline: 2px solid #bac8ff; border-color: var(--accent); }
+  .cand { display: flex; gap: 9px; align-items: center; padding: 8px 11px; border: 1px solid var(--line); border-radius: 8px; margin: 6px 0; cursor: pointer; }
+  .cand:has(input:checked) { border-color: var(--accent); background: #f0f3ff; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 9px 16px; cursor: pointer; background: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.ghost { background: #eef1f8; color: var(--ink); font-weight: 500; padding: 6px 12px; font-size: 13px; }
+  .msg { margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 14px; display: none; white-space: pre-line; }
+  textarea { width: 100%; min-height: 280px; font-family: var(--mono); font-size: 12.5px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+  .recalc { display: flex; gap: 8px; align-items: center; font-size: 14px; margin-top: 8px; }
+  .msg.ok { display: block; background: #e6f6ec; color: #135c33; }
+  .msg.err { display: block; background: #fdecec; color: #8f1d1d; }
+  .hint { font-size: 12.5px; color: var(--muted); margin-top: 10px; }
+  details { margin-top: 10px; font-size: 13px; }
+  .bar-row { margin: 12px 0; }
+  .bar-label { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 4px; }
+  .bar { height: 14px; background: #edf0f7; border-radius: 7px; overflow: hidden; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, #4c6ef5, #3b5bdb); width: 0; transition: width .5s; }
+  .total { font-size: 28px; font-weight: 700; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 7px 16px; margin: 0; font-size: 14px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-family: var(--mono); font-size: 13px; word-break: break-all; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .on { background: var(--ok); } .off { background: var(--bad); }
+  .pill { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
+  .pill.ok { background: #e6f6ec; color: var(--ok); }
+  .pill.bad { background: #fdecec; color: var(--bad); }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; font-size: 14px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px; border-bottom: 2px solid var(--line); white-space: nowrap; }
+  td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td.mono { font-family: var(--mono); font-size: 12px; }
+  .link-ok { color: var(--ok); font-size: 11.5px; } .link-bad { color: var(--bad); font-size: 11.5px; font-weight: 600; }
+  pre { background: #10162a; color: #d3ddff; padding: 14px; border-radius: 10px; overflow: auto; font-size: 12.5px; margin: 10px 0 0; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🗳️ Blockchain Voting</h1>
+  <span id="roleBadge" class="badge">…</span>
+  <span class="id" id="nodeId"></span>
+</header>
+
+<main>
+  <div class="banner bad" id="chainBanner"></div>
+  <div class="banner warn" id="configBanner"></div>
+
+  <!-- A. Voting form -->
+  <section class="card">
+    <h2>Cast a vote</h2>
+    <form id="voteForm" autocomplete="off">
+      <label class="field" for="firstName">First name</label>
+      <input type="text" id="firstName" maxlength="60" required>
+      <label class="field" for="lastName">Last name</label>
+      <input type="text" id="lastName" maxlength="60" required>
+      <label class="field">Candidate</label>
+      <div id="candidates"></div>
+      <div style="margin-top:14px"><button id="voteBtn" type="submit">Submit vote</button></div>
+    </form>
+    <div class="msg" id="voteMsg"></div>
+    <p class="hint" id="cryptoHint">Your browser encrypts the vote (AES-256-GCM + RSA-OAEP, Web Crypto)
+      with this node's public key before sending it.</p>
+    <details id="sentBox" hidden>
+      <summary>What the browser actually sent</summary>
+      <pre id="sentEnvelope"></pre>
+    </details>
+  </section>
+
+  <!-- B. Results -->
+  <section class="card">
+    <h2>Results</h2>
+    <div><span class="total" id="total">–</span> <span style="color:var(--muted)">votes in total</span></div>
+    <div id="bars"></div>
+    <p class="hint" id="resultsHint">Counted by decrypting every block with this node's private key.</p>
+  </section>
+
+  <!-- D. Network status -->
+  <section class="card">
+    <h2>Network status</h2>
+    <dl>
+      <dt>This node</dt><dd id="thisNode">–</dd>
+      <dt>Role</dt><dd id="role">–</dd>
+      <dt>Peer</dt><dd id="peerAddr">–</dd>
+      <dt>Peer status</dt><dd id="peerStatus">–</dd>
+      <dt>Peer key</dt><dd id="peerKey">–</dd>
+      <dt>Chain length</dt><dd id="chainLen">–</dd>
+      <dt>Peer chain length</dt><dd id="peerChainLen">–</dd>
+      <dt>In sync</dt><dd id="inSync">–</dd>
+    </dl>
+  </section>
+
+  <!-- C. Blockchain viewer -->
+  <section class="card wide">
+    <h2>Blockchain <span class="pill" id="validPill">checking…</span></h2>
+    <div class="toolbar">
+      <button id="validateBtn">Validate &amp; repair</button>
+      <span id="validMsg" style="color:var(--muted)"></span>
+    </div>
+    <div class="msg" id="repairMsg"></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>#</th><th>Timestamp (UTC)</th><th>Previous hash</th><th>Hash</th><th>Encrypted vote</th><th></th></tr></thead>
+        <tbody id="chainBody"></tbody>
+      </table>
+    </div>
+    <div id="editBox" hidden>
+      <h2 style="margin-top:18px">Edit block #<span id="editIndex"></span>
+        <span style="font-weight:400;color:var(--muted);font-size:13px">simulates an attacker changing this node's stored blockchain.json</span></h2>
+      <textarea id="editText" spellcheck="false"></textarea>
+      <label class="recalc"><input type="checkbox" id="recalcHash"> Also recalculate this block's hash (a smarter attacker)</label>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button id="saveEdit">Save edited block</button>
+        <button class="ghost" id="cancelEdit">Cancel</button>
+      </div>
+    </div>
+    <div id="decryptBox" hidden>
+      <h2 style="margin-top:18px">Decryption demo <button class="ghost" id="closeDecrypt">close</button></h2>
+      <pre id="decryptOut"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const short = (v, n = 12) => { const s = typeof v === "string" ? v : JSON.stringify(v ?? ""); return s.length > n ? s.slice(0, n) + "…" : s; };
+const onThisComputer = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+// Web Crypto (crypto.subtle) only exists in a "secure context": https:// or http://localhost.
+const canEncrypt = !!(window.isSecureContext && window.crypto && crypto.subtle);
+
+async function api(path, options) {
+  try {
+    const r = await fetch(path, options);
+    let body = {};
+    try { body = await r.json(); } catch (_) {}
+    return { ok: r.ok, status: r.status, body };
+  } catch (e) {
+    return { ok: false, status: 0, body: { error: "This node is not responding" } };
+  }
+}
+
+// ---------------------------------------------------------- hybrid encryption in the browser
+function pemToArrayBuffer(pem) {
+  const b64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  return Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+}
+function toBase64(buffer) {
+  let s = ""; for (const b of new Uint8Array(buffer)) s += String.fromCharCode(b);
+  return btoa(s);
+}
+// Same envelope format as create_envelope() in app.py:
+//   donnees = AES-256-GCM(vote), nonce = 12 random bytes, cles[node_id] = RSA-OAEP(AES key)
+async function encryptVote(vote) {
+  const { node_id, public_key } = (await api("/public-key")).body;
+  if (!public_key) throw new Error("Could not get this node's public key");
+  const rsaKey = await crypto.subtle.importKey("spki", pemToArrayBuffer(public_key),
+                                               { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
+  const aesKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt"]);
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const donnees = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, aesKey,
+                                              new TextEncoder().encode(JSON.stringify(vote)));
+  const wrappedKey = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, rsaKey,
+                                                 await crypto.subtle.exportKey("raw", aesKey));
+  return { donnees: toBase64(donnees), nonce: toBase64(nonce), cles: { [node_id]: toBase64(wrappedKey) } };
+}
+
+// ---------------------------------------------------------- voting form
+let candidatesShown = false;
+function showCandidates(list) {
+  if (candidatesShown) return;
+  candidatesShown = true;
+  $("candidates").innerHTML = list.map((c, i) =>
+    `<label class="cand"><input type="radio" name="candidate" value="${esc(c)}" ${i === 0 ? "checked" : ""}> ${esc(c)}</label>`).join("");
+}
+
+function showMessage(text, ok) {
+  const m = $("voteMsg"); m.textContent = text; m.className = "msg " + (ok ? "ok" : "err");
+}
+
+if (!canEncrypt) {
+  $("voteBtn").disabled = true;
+  $("cryptoHint").innerHTML = "<b>Voting is disabled on this page.</b> Browsers only allow Web Crypto on " +
+    "https:// or http://localhost, and this app will not send a plaintext vote over Wi-Fi. " +
+    "Open <b>http://127.0.0.1:" + esc(location.port || 80) + "</b> on the computer running this node to vote. " +
+    "Results and the blockchain can be viewed from anywhere.";
+}
+
+$("voteForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const checked = document.querySelector("input[name=candidate]:checked");
+  const vote = { first_name: $("firstName").value.trim(), last_name: $("lastName").value.trim(),
+                 candidate: checked ? checked.value : "" };
+  if (!vote.first_name || !vote.last_name) return showMessage("Please enter a first and last name.", false);
+  $("voteBtn").disabled = true;
+  try {
+    const envelope = await encryptVote(vote);
+    $("sentEnvelope").textContent = JSON.stringify({ envelope }, null, 2);
+    $("sentBox").hidden = false;
+    const r = await api("/vote", { method: "POST", headers: { "Content-Type": "application/json" },
+                                   body: JSON.stringify({ envelope }) });
+    showMessage(r.ok ? "✅ " + r.body.message : "❌ " + (r.body.error || "Error " + r.status), r.ok);
+    if (r.ok) { $("firstName").value = ""; $("lastName").value = ""; refreshAll(true); }
+  } catch (err) {
+    showMessage("❌ Encryption failed: " + err.message, false);
+  } finally {
+    $("voteBtn").disabled = false;
+  }
+});
+
+// ---------------------------------------------------------- status, results, chain
+let health = null;
+async function refreshHealth() {
+  const r = await api("/health");
+  if (!r.ok) { $("peerStatus").textContent = "this node is not responding"; return; }
+  const h = health = r.body;
+  showCandidates(h.candidates);
+  $("roleBadge").textContent = h.role; $("roleBadge").className = "badge " + h.role;
+  $("nodeId").textContent = h.node_id;
+  document.title = `${h.role} ${h.node_id} – Blockchain Voting`;
+  $("thisNode").textContent = `${h.node_id} @ ${h.host}:${h.port}`;
+  $("role").textContent = h.role === "leader" ? "LEADER (adds blocks)" : "FOLLOWER (forwards votes to the leader)";
+  $("peerAddr").textContent = `${h.peer}:${h.peer_port}` + (h.peer_role ? ` (${h.peer_role})` : "");
+  $("peerStatus").innerHTML = h.peer_online
+    ? `<span class="dot on"></span>online (seen ${esc(h.peer_last_seen_seconds)} s ago)`
+    : `<span class="dot off"></span>offline`;
+  $("peerKey").textContent = h.peer_node_id ? h.peer_node_id + " (public key stored)" : "not received yet";
+  $("chainLen").textContent = `${h.chain_length} blocks`;
+  $("peerChainLen").textContent = h.peer_online ? `${h.peer_chain_length} blocks` : "–";
+  const inSync = h.peer_online && h.peer_chain_length === h.chain_length && h.peer_last_hash === h.last_hash;
+  $("inSync").innerHTML = !h.peer_online ? "unknown (peer offline)"
+    : inSync ? `<span class="dot on"></span>yes, same last hash` : `<span class="dot off"></span>no (syncing…)`;
+  $("configBanner").textContent = h.config_warning || "";
+  $("configBanner").classList.toggle("show", !!h.config_warning);
+}
+
+async function refreshResults() {
+  const r = await api("/results");
+  if (!r.ok) {
+    $("total").textContent = "–";
+    $("bars").innerHTML = `<p class="msg err" style="display:block">${esc(r.body.error)}</p>`;
+    return;
+  }
+  const { total, results, undecryptable, decrypted_by } = r.body;
+  $("total").textContent = total;
+  $("bars").innerHTML = results.map(({ candidate, votes }) => `
+    <div class="bar-row">
+      <div class="bar-label"><span>${esc(candidate)}</span><b>${votes} vote${votes === 1 ? "" : "s"}</b></div>
+      <div class="bar"><div style="width:${total ? (100 * votes / total).toFixed(1) : 0}%"></div></div>
+    </div>`).join("");
+  $("resultsHint").textContent = `Counted by decrypting every block with ${decrypted_by}'s private key.` +
+    (undecryptable ? ` ⚠ ${undecryptable} block(s) could not be decrypted by this node.` : "");
+}
+
+let lastChainKey = "";
+let currentBlocks = [];
+async function refreshChain(force) {
+  const v = await api("/validate");
+  const valid = !!v.body.valid;
+  $("validPill").textContent = valid ? "✔ valid" : "✘ INVALID";
+  $("validPill").className = "pill " + (valid ? "ok" : "bad");
+  $("validMsg").textContent = v.body.message || v.body.error || "";
+  $("chainBanner").innerHTML = valid ? "" :
+    `<b>Integrity check failed:</b> ${esc(v.body.message)}. New votes and results are blocked on this node. ` +
+    `Click <b>Validate &amp; repair</b> to restore the peer's valid copy.`;
+  $("chainBanner").classList.toggle("show", !valid);
+
+  const key = `${valid}|${v.body.message}|${health ? health.last_hash : ""}`;
+  if (!force && key === lastChainKey) return;
+  lastChainKey = key;
+  const blocks = currentBlocks = (await api("/chain")).body.chain || [];
+  $("chainBody").innerHTML = blocks.map((b, i) => {
+    if (typeof b !== "object" || b === null) return `<tr><td>${i}</td><td colspan="5" class="link-bad">malformed block</td></tr>`;
+    const prev = i > 0 && blocks[i - 1] ? blocks[i - 1].hash : null;
+    const linked = i === 0 || b.previous_hash === prev;
+    const env = b.encrypted_vote;
+    const envText = typeof env === "object" && env
+      ? `<span class="mono">donnees: ${esc(short(env.donnees, 28))}<br>nonce: ${esc(short(env.nonce, 16))}</span><br>` +
+        `<span style="color:var(--muted)">AES key wrapped for: ${esc(Object.keys(env.cles || {}).join(", "))}</span>`
+      : esc(short(env, 40));
+    const decryptBtn = !onThisComputer ? "" : `<button class="ghost" data-edit="${i}">Edit</button> ` +
+      (i > 0 ? `<button class="ghost" data-decrypt="${i}">Decrypt</button>` : "");
+    return `<tr>
+      <td><b>${esc(b.index)}</b></td>
+      <td>${esc(b.timestamp)}</td>
+      <td class="mono">${esc(short(b.previous_hash, 16))}<br>${i === 0 ? "" : linked
+            ? `<span class="link-ok">= hash of #${i - 1} ✔</span>` : `<span class="link-bad">≠ hash of #${i - 1} ✘</span>`}</td>
+      <td class="mono">${esc(short(b.hash, 16))}</td>
+      <td>${envText}</td>
+      <td>${decryptBtn}</td></tr>`;
+  }).join("");
+}
+
+function showRepair(text, ok) {
+  const m = $("repairMsg"); m.textContent = text; m.className = "msg " + (ok ? "ok" : "err");
+}
+
+// ---------------------------------------------------------- tamper demo: edit a stored block
+function openEditor(i) {
+  $("editIndex").textContent = i;
+  $("editText").value = JSON.stringify(currentBlocks[i], null, 2);
+  $("recalcHash").checked = false;
+  $("decryptBox").hidden = true;
+  $("editBox").hidden = false;
+  $("editBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+$("cancelEdit").onclick = () => { $("editBox").hidden = true; };
+$("saveEdit").onclick = async () => {
+  const index = Number($("editIndex").textContent);
+  let block;
+  try { block = JSON.parse($("editText").value); }
+  catch (err) { return alert("This is not valid JSON: " + err.message); }
+  const r = await api("/tamper", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ index, block, recalculate_hash: $("recalcHash").checked }) });
+  $("editBox").hidden = true;
+  if (!r.ok) showRepair("❌ " + r.body.error, false);
+  else if (r.body.valid) showRepair(`✏️ Block #${index} saved, and the chain still validates locally ` +
+    `(${r.body.message}).\nThe peer still holds the original block, so the two copies now differ.`, true);
+  else showRepair(`✏️ Block #${index} saved to blockchain.json.\n✘ Integrity check: ${r.body.message}`, false);
+  refreshAll(true);
+};
+
+// ---------------------------------------------------------- validate, and repair if needed
+$("validateBtn").onclick = async () => {
+  $("validMsg").textContent = "validating…";
+  const r = await api("/validate?repair=1");
+  const b = r.body;
+  if (!r.ok) showRepair("❌ " + (b.error || "This node is not responding"), false);
+  else if (b.problem === undefined) showRepair(`✔ Chain is valid (${b.message}). Nothing to repair.`, true);
+  else if (b.repaired) showRepair(`✘ Problem found: ${b.problem}\n✔ Repaired: ${b.repair_message}`, true);
+  else showRepair(`✘ Problem found: ${b.problem}\n❌ Repair failed: ${b.repair_message}`, false);
+  refreshAll(true);
+};
+
+$("chainBody").addEventListener("click", async e => {
+  const d = e.target.dataset || {};
+  if (d.edit !== undefined) return openEditor(Number(d.edit));
+  const i = d.decrypt;
+  if (!i) return;
+  const r = await api("/decrypt/" + i);
+  $("decryptOut").textContent = JSON.stringify(r.ok ? r.body : { error: r.body.error }, null, 2);
+  $("decryptBox").hidden = false;
+  $("decryptBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
+});
+$("closeDecrypt").onclick = () => { $("decryptBox").hidden = true; };
+
+async function refreshAll(force) {
+  await refreshHealth();
+  await Promise.all([refreshResults(), refreshChain(force)]);
+}
+refreshAll(true);
+setInterval(() => refreshAll(false), 3000);
+</script>
+</body>
+</html>
