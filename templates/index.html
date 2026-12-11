@@ -55,12 +55,38 @@
   .pill.ok { background: #e6f6ec; color: var(--ok); }
   .pill.bad { background: #fdecec; color: var(--bad); }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; font-size: 14px; }
-  .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px; border-bottom: 2px solid var(--line); white-space: nowrap; }
-  td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  td.mono { font-family: var(--mono); font-size: 12px; }
-  .link-ok { color: var(--ok); font-size: 11.5px; } .link-bad { color: var(--bad); font-size: 11.5px; font-weight: 600; }
+  /* ---- blockchain viewer: blocks side by side, scrolled horizontally ---- */
+  .chain-scroll { display: flex; align-items: stretch; overflow-x: auto; padding: 8px 4px 16px; scroll-snap-type: x proximity; }
+  .chain-scroll::-webkit-scrollbar { height: 10px; }
+  .chain-scroll::-webkit-scrollbar-thumb { background: #c5cbe0; border-radius: 5px; }
+  .chain-scroll::-webkit-scrollbar-track { background: #eef1f8; border-radius: 5px; }
+  .block { flex: 0 0 250px; display: flex; flex-direction: column; background: #fff; border: 2px solid #c3cdee;
+           border-radius: 12px; overflow: hidden; scroll-snap-align: start;
+           box-shadow: 0 5px 0 #d9dff3, 0 8px 18px rgba(20, 26, 46, .08); }
+  .block.genesis { border-color: #2f3a5c; box-shadow: 0 5px 0 #c9cedc, 0 8px 18px rgba(20, 26, 46, .08); }
+  .block.bad { border-color: var(--bad); box-shadow: 0 5px 0 #f3c4c4, 0 8px 18px rgba(201, 42, 42, .18); }
+  .block-head { display: flex; justify-content: space-between; align-items: center; padding: 9px 12px;
+                background: #3b5bdb; color: #fff; font-weight: 700; }
+  .block.genesis .block-head { background: #2f3a5c; }
+  .block.bad .block-head { background: var(--bad); }
+  .block-head small { font-size: 11px; font-weight: 600; letter-spacing: .06em; opacity: .85; }
+  .block-body { flex: 1; padding: 10px 12px 4px; }
+  .fld { margin-bottom: 9px; }
+  .fld .k { color: var(--muted); font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  .fld .v { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .fld .sub { font-size: 11.5px; color: var(--muted); }
+  .swatch { flex: 0 0 auto; width: 12px; height: 12px; border-radius: 3px; border: 1px solid rgba(0, 0, 0, .15); }
+  .block-problem { background: #fdecec; color: #8f1d1d; font-size: 12px; padding: 6px 8px; border-radius: 6px; margin-bottom: 9px; }
+  .block-actions { display: flex; gap: 6px; padding: 6px 12px 12px; }
+  /* the link between two blocks: block N's previous_hash points back to block N-1 */
+  .chain-link { flex: 0 0 58px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+                gap: 5px; color: var(--ok); font-size: 10.5px; font-weight: 700; text-align: center; }
+  .chain-link .line { position: relative; width: 100%; height: 4px; background: currentColor; border-radius: 2px; }
+  .chain-link .line::before { content: ""; position: absolute; left: -3px; top: -5px; border-right: 9px solid currentColor;
+                              border-top: 7px solid transparent; border-bottom: 7px solid transparent; }
+  .chain-link.broken { color: var(--bad); }
+  .chain-link.broken .line { background: repeating-linear-gradient(90deg, currentColor 0 6px, transparent 6px 11px); }
+  .scroll-btns { margin-left: auto; display: flex; gap: 6px; }
   pre { background: #10162a; color: #d3ddff; padding: 14px; border-radius: 10px; overflow: auto; font-size: 12.5px; margin: 10px 0 0; white-space: pre-wrap; word-break: break-all; }
 </style>
 </head>
@@ -125,14 +151,17 @@
     <div class="toolbar">
       <button id="validateBtn">Validate &amp; repair</button>
       <span id="validMsg" style="color:var(--muted)"></span>
+      <span class="scroll-btns">
+        <button class="ghost" id="scrollFirst" title="Genesis block">⏮ Genesis</button>
+        <button class="ghost" id="scrollLeft" title="Scroll left">◀</button>
+        <button class="ghost" id="scrollRight" title="Scroll right">▶</button>
+        <button class="ghost" id="scrollLast" title="Newest block">Newest ⏭</button>
+      </span>
     </div>
     <div class="msg" id="repairMsg"></div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>#</th><th>Timestamp (UTC)</th><th>Previous hash</th><th>Hash</th><th>Encrypted vote</th><th></th></tr></thead>
-        <tbody id="chainBody"></tbody>
-      </table>
-    </div>
+    <div class="chain-scroll" id="chainBody"></div>
+    <p class="hint">Each block stores the hash of the block before it (same colour square = matching hash).
+      Scroll sideways with the mouse wheel, the scrollbar or the buttons.</p>
     <div id="editBox" hidden>
       <h2 style="margin-top:18px">Edit block #<span id="editIndex"></span>
         <span style="font-weight:400;color:var(--muted);font-size:13px">simulates an attacker changing this node's stored blockchain.json</span></h2>
@@ -298,27 +327,93 @@ async function refreshChain(force) {
   if (!force && key === lastChainKey) return;
   lastChainKey = key;
   const blocks = currentBlocks = (await api("/chain")).body.chain || [];
-  $("chainBody").innerHTML = blocks.map((b, i) => {
-    if (typeof b !== "object" || b === null) return `<tr><td>${i}</td><td colspan="5" class="link-bad">malformed block</td></tr>`;
-    const prev = i > 0 && blocks[i - 1] ? blocks[i - 1].hash : null;
-    const linked = i === 0 || b.previous_hash === prev;
-    const env = b.encrypted_vote;
-    const envText = typeof env === "object" && env
-      ? `<span class="mono">donnees: ${esc(short(env.donnees, 28))}<br>nonce: ${esc(short(env.nonce, 16))}</span><br>` +
-        `<span style="color:var(--muted)">AES key wrapped for: ${esc(Object.keys(env.cles || {}).join(", "))}</span>`
-      : esc(short(env, 40));
-    const decryptBtn = !onThisComputer ? "" : `<button class="ghost" data-edit="${i}">Edit</button> ` +
-      (i > 0 ? `<button class="ghost" data-decrypt="${i}">Decrypt</button>` : "");
-    return `<tr>
-      <td><b>${esc(b.index)}</b></td>
-      <td>${esc(b.timestamp)}</td>
-      <td class="mono">${esc(short(b.previous_hash, 16))}<br>${i === 0 ? "" : linked
-            ? `<span class="link-ok">= hash of #${i - 1} ✔</span>` : `<span class="link-bad">≠ hash of #${i - 1} ✘</span>`}</td>
-      <td class="mono">${esc(short(b.hash, 16))}</td>
-      <td>${envText}</td>
-      <td>${decryptBtn}</td></tr>`;
+  // The server's message names the first broken block, e.g. "Block 2: stored hash does not match ..."
+  const badMatch = !valid && /^Block (\d+): (.*)$/.exec(v.body.message || "");
+  const badIndex = badMatch ? Number(badMatch[1]) : -1;
+
+  const scroller = $("chainBody");
+  const wasAtEnd = scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 40;
+  const grew = blocks.length > renderedLength;
+  const oldLeft = scroller.scrollLeft;
+
+  scroller.innerHTML = blocks.map((b, i) => {
+    const link = i === 0 ? "" : renderLink(b, blocks[i - 1], i);
+    return link + renderBlock(b, i, i === badIndex ? badMatch[2] : null);
   }).join("");
+
+  if (badIndex >= 0) {
+    const bad = scroller.querySelector(".block.bad");
+    if (bad) scroller.scrollTo({ left: bad.offsetLeft - scroller.offsetLeft - 80, behavior: "smooth" });
+  } else if (grew && (wasAtEnd || renderedLength === 0)) {
+    scroller.scrollTo({ left: scroller.scrollWidth, behavior: renderedLength === 0 ? "auto" : "smooth" });
+  } else {
+    scroller.scrollLeft = oldLeft;
+  }
+  renderedLength = blocks.length;
 }
+
+let renderedLength = 0;
+
+// Same hash -> same colour, so the eye can follow "hash of #N" == "previous hash of #N+1".
+function hashColor(h) {
+  return typeof h === "string" && /^[0-9a-f]{6}/.test(h) ? `hsl(${parseInt(h.slice(0, 6), 16) % 360} 70% 52%)` : "#bbb";
+}
+
+function hashField(label, h, note) {
+  return `<div class="fld"><div class="k">${label}</div>
+    <div class="v"><span class="swatch" style="background:${hashColor(h)}"></span>${esc(short(h, 20))}</div>
+    ${note ? `<div class="sub">${note}</div>` : ""}</div>`;
+}
+
+function renderLink(block, previous, i) {
+  const ok = block && previous && typeof block === "object" && block.previous_hash === previous.hash;
+  return `<div class="chain-link ${ok ? "" : "broken"}" title="previous_hash of #${i} ${ok ? "=" : "≠"} hash of #${i - 1}">
+    <span>${ok ? "✔" : "✘"}</span><div class="line"></div><span>prev<br>hash</span></div>`;
+}
+
+function renderBlock(b, i, problem) {
+  if (typeof b !== "object" || b === null) {
+    return `<div class="block bad"><div class="block-head">Block #${i}<small>MALFORMED</small></div>
+      <div class="block-body"><div class="block-problem">This entry is not a block object.</div></div></div>`;
+  }
+  const genesis = i === 0;
+  const env = b.encrypted_vote;
+  const vote = typeof env === "object" && env
+    ? `<div class="fld"><div class="k">Encrypted vote (AES-GCM)</div><div class="v">${esc(short(env.donnees, 22))}</div>
+         <div class="sub">nonce ${esc(short(env.nonce, 12))}</div></div>
+       <div class="fld"><div class="k">AES key wrapped (RSA) for</div>
+         <div class="sub">${Object.keys(env.cles || {}).map(esc).join("<br>")}</div></div>`
+    : `<div class="fld"><div class="k">Data</div><div class="v">${esc(short(env, 30))}</div></div>`;
+  const buttons = !onThisComputer ? "" : `<div class="block-actions">
+      <button class="ghost" data-edit="${i}">Edit</button>
+      ${genesis ? "" : `<button class="ghost" data-decrypt="${i}">Decrypt</button>`}</div>`;
+  return `<div class="block ${genesis ? "genesis" : ""} ${problem ? "bad" : ""}">
+    <div class="block-head">Block #${esc(b.index)}<small>${problem ? "✘ INVALID" : genesis ? "GENESIS" : "VOTE"}</small></div>
+    <div class="block-body">
+      ${problem ? `<div class="block-problem">${esc(problem)}</div>` : ""}
+      <div class="fld"><div class="k">Timestamp (UTC)</div><div class="v">${esc(b.timestamp)}</div></div>
+      ${hashField("Previous hash", b.previous_hash)}
+      ${vote}
+      ${hashField("Hash (SHA-256)", b.hash)}
+    </div>
+    ${buttons}
+  </div>`;
+}
+
+// Mouse wheel scrolls the chain sideways (until an end is reached, then the page scrolls).
+$("chainBody").addEventListener("wheel", e => {
+  const el = e.currentTarget;
+  if (el.scrollWidth <= el.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  const atStart = el.scrollLeft <= 0 && e.deltaY < 0;
+  const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1 && e.deltaY > 0;
+  if (atStart || atEnd) return;
+  el.scrollLeft += e.deltaY;
+  e.preventDefault();
+}, { passive: false });
+$("scrollLeft").onclick = () => $("chainBody").scrollBy({ left: -310, behavior: "smooth" });
+$("scrollRight").onclick = () => $("chainBody").scrollBy({ left: 310, behavior: "smooth" });
+$("scrollFirst").onclick = () => $("chainBody").scrollTo({ left: 0, behavior: "smooth" });
+$("scrollLast").onclick = () => $("chainBody").scrollTo({ left: $("chainBody").scrollWidth, behavior: "smooth" });
 
 function showRepair(text, ok) {
   const m = $("repairMsg"); m.textContent = text; m.className = "msg " + (ok ? "ok" : "err");
