@@ -1,192 +1,122 @@
-# Blockchain Voting: educational two-node prototype
+# Web3 DApp for student grades management
 
-The same `app.py` and `templates/index.html` run on both computers. Only the IP addresses in the start command change.
+A decentralized grades application. 5 nodes run on 5 ports of the same machine; each hosts one actor and keeps its own blockchain. The teacher publishes grades as signed transactions, each mined into a block with **proof of work (difficulty 4)** and broadcast to every node. Each actor consults, from their own node, only what they are allowed to see.
 
-```
-blockchain_exam/
-├── app.py                 all Python: blockchain, hybrid encryption, networking, Flask API
-├── templates/index.html   frontend (HTML/CSS/vanilla JS + Web Crypto)
-└── node_data_5000/        created at first start: private_key.pem, public_key.pem,
-                           peer_public_key.pem, blockchain.json
-```
+| Port | Actor | Can write? | Can consult |
+|---|---|---|---|
+| 5000 | Teacher | yes: publishes grades | all the grades they published |
+| 5001 | Student (**your full name**) | no | only their own grades |
+| 5002 | Student "Sami" | no | only their own grades |
+| 5003 | Registrar | no | all the grades |
+| 5004 | Dean | no | the list (student, course), not the values |
 
-> This is a teaching prototype, **not** a real election system. See [Limitations](#limitations).
-
-**Running on two PCs or two VMs (Windows or Linux)?** Follow the step-by-step guide in [HOW_TO_USE.md](HOW_TO_USE.md).
-
----
-
-## 1. Install (both computers, ~1 min)
+## Run (~1 min)
 
 ```powershell
 python -m pip install flask cryptography
 ```
 
-## 2. Find each computer's IPv4 address
-
 ```powershell
-ipconfig
+powershell -ExecutionPolicy Bypass -File start_nodes.ps1 -FullName "Your Full Name"
 ```
 
-Look under **"Wireless LAN adapter Wi-Fi"** → `IPv4 Address`, e.g. `192.168.1.10`.
-
-## 3. Open port 5000 in the Windows firewall (both computers, admin PowerShell)
+This opens 5 node windows and 5 browser tabs (`http://127.0.0.1:5000` … `:5004`). To start one node by hand:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Blockchain Voting 5000" -Direction Inbound -Protocol TCP -LocalPort 5000 -Action Allow -Profile Any
+python app.py --port 5001 --role student --name "Your Full Name"
 ```
 
-Windows may also show an "Allow Python through the firewall" pop-up on first start. Tick both **Private** and **Public** networks.
+Data per node: `grades_data_<port>/` (private key, directory of public keys, `blockchain.json`). Delete these folders to reset.
 
-To remove the rule after the demo:
+## How the requirements are met
 
-```powershell
-Remove-NetFirewallRule -DisplayName "Blockchain Voting 5000"
-```
+**Decentralized:** 5 nodes, 5 separate blockchains, the same code. Nodes discover each other's public identities (role, name, RSA public key) and gossip them.
 
-## 4. Start the nodes
+**Proof of work:** a block's hash is `SHA-256(index|timestamp|previous_hash|SHA-256(transactions)|nonce)`. The nonce is increased until the hash starts with `0000`.
 
-Computer A (`192.168.1.10`):
+**Consensus:** every 3 s, each node asks its peers for their chain length and adopts the **longest valid chain**. A chain is valid only if every hash, proof of work, signature and link checks out.
 
-```powershell
-python app.py --host 192.168.1.10 --peer 192.168.1.11
-```
+**Business rule:** each grade carries `record_id = SHA-256(student|course)`. A second grade for the same student and course is refused by the teacher's node, and by every node during validation.
 
-Computer B (`192.168.1.11`):
+### Confidentiality: hybrid encryption (AES-256-GCM + RSA-OAEP)
+Each grade transaction holds two envelopes. The data is encrypted with a fresh AES key, and that key is encrypted with the RSA public key of each authorised reader:
 
-```powershell
-python app.py --host 192.168.1.11 --peer 192.168.1.10
-```
-
-The node with the **lowest IP** becomes the **leader** (here A). Both computers compute this the same way, so they always agree.
-
-Optional flags: `--port`, `--peer-port` (default 5000) and `--data-dir`.
-
-## 5. Open the frontend
-
-| Where | URL | What works |
+| Envelope | Content | Authorised readers |
 |---|---|---|
-| On the node's own computer | `http://127.0.0.1:5000` | everything, including **voting** and **Decrypt** |
-| From any computer on the Wi-Fi | `http://192.168.1.10:5000` | results, blockchain, status (voting disabled) |
+| `info` | student, course | teacher, the student, registrar, dean |
+| `grade` | student, course, grade | teacher, the student, registrar |
 
-Why voting needs `127.0.0.1`: browsers only enable Web Crypto (`crypto.subtle`) on `https://` or `localhost`. The page encrypts the vote **in the browser** before sending it. Rather than send a plaintext vote over Wi-Fi, the page disables voting when Web Crypto is unavailable.
+Access control is cryptographic. The other student holds no key for either envelope, so they see only ciphertext. The dean can open `info` but not `grade`.
 
-## 6. Check that the nodes communicate
+### Integrity: four protections, checked on every node
+1. **SHA-256 hash** of each block: any change no longer matches the stored hash.
+2. **Proof of work**: a recalculated hash no longer starts with `0000`.
+3. **Teacher's RSA-PSS digital signature** on each grade: even if the proof of work is redone, a modified or forged grade, or a grade attributed to a false author, fails verification. Only the teacher's key (pinned in the directory) is accepted.
+4. **Chain links** (`previous_hash`): changing a block breaks the link to the next block.
 
-1. Each terminal prints `Peer node_xxxxxxxx (leader/follower) is ONLINE` and `Key exchange: stored the public key of peer ...`.
-2. On the web page, **Network status** shows a green "online" and the peer's key ID.
-3. From the other computer:
+Received blocks failing any check are **refused**. A locally modified chain is **detected** (red INVALID), and its data is no longer used.
 
-```powershell
-Test-NetConnection 192.168.1.10 -Port 5000
-```
+### Availability
+Each node holds a full copy. A stopped node does not stop the others: the teacher still publishes and broadcasts to the nodes that are online. A restarted node downloads the up-to-date chain from its peers (longest valid chain).
 
-```powershell
-curl.exe http://192.168.1.10:5000/health
-```
+## Screenshots to take (the page clock shows the date and time, top right)
 
-If `TcpTestSucceeded : False`, check the firewall rule first. Many university/public Wi-Fi networks block device-to-device traffic ("client isolation"). If so, connect both laptops to a **phone hotspot**.
+**Confidentiality**
+1. Teacher tab (5000): publish **Sami / Blockchain / 14**.
+2. Registrar tab (5003), table *Records stored on this node*: `Sami | Blockchain | 14/20`.
+3. Your student tab (5001): the same record shows `🔒 unreadable` + ciphertext.
+4. Dean tab (5004): `Sami | Blockchain | 🔒 unreadable` (no value).
 
-A yellow **Configuration mismatch** banner means the two start commands do not mirror each other.
+**Integrity**
+1. On any node, click **Edit** on a block, change one character of `grade` → `donnees`, then **Save modified block**. The card turns red: *stored hash does not match…*
+2. Optional: tick *also recalculate the block hash* (detected as *invalid proof of work*), or *also redo the proof of work* (detected as *INVALID DIGITAL SIGNATURE*).
+3. Click **Validate & repair**. The node adopts the longest valid chain from its peers.
 
----
+**Availability**
+1. Close the Dean window (node 5004). The *Network* table on the other tabs shows `5004 offline`.
+2. Teacher publishes a new grade: "broadcast to 3/4 nodes", and the other nodes show it.
+3. Restart the dean: `python app.py --port 5004 --role dean --name "Dean"`. Its window prints *adopted the longest valid chain (1 new block(s))*, and its tab shows the new record.
 
-## 7. Demonstration scenario (~10 min)
+## Deploy on Render (5 web services)
+`render.yaml` is a Render Blueprint that creates the 5 nodes as 5 independent web services. They reach each other through their public `https://….onrender.com` URLs.
 
-**Step 1: Start node A.** Run the A command. The terminal shows `role: LEADER` and "Peer offline".
+1. Generate one private key per node (kept locally in `render_keys/`, which is git-ignored):
+   ```
+   python make_keys.py
+   ```
+2. Push the repository to GitHub, then in Render: **New → Blueprint** → pick the repository.
+3. Render asks for `NODE_PRIVATE_KEY` for each service: paste the content of `render_keys/<service>.txt` (or the `.pem`).
+4. Open `https://handous-grades-teacher.onrender.com` and publish a grade. The other 4 URLs show it.
 
-**Step 2: Start node B.** Run the B command. Both terminals print "ONLINE" and the key exchange. Open `http://127.0.0.1:5000` on each computer.
+If Render gives a service another URL (name already taken), edit `PEERS` in the environment group **handous-grades-shared**.
 
-**Step 3: Vote from A.** Enter `Ali` / `Ben Salah` / Candidate A → *Submit vote*. The message says "Vote recorded in block #1". Open *What the browser actually sent* to show that only an encrypted envelope left the browser.
+Every option can also be set with an environment variable, which is how Render configures the nodes:
 
-**Step 4: Check it on B.** Within ~3 s, B's page shows block #1 and the same results. B's terminal shows `Received from leader: block 1 added`.
+| Variable | Meaning |
+|---|---|
+| `PORT` | listening port (set by Render) |
+| `NODE_ROLE`, `NODE_NAME` | role and actor name |
+| `HOST` | `0.0.0.0` to accept connections from other machines |
+| `PEERS` | comma list of peer URLs; the node skips its own |
+| `PUBLIC_URL` | URL the other nodes use for this one (Render sets `RENDER_EXTERNAL_URL`, used automatically) |
+| `NODE_PRIVATE_KEY` | the node's RSA private key (PEM, real newlines or `\n`) |
+| `PEER_TIMEOUT_SCALE` | multiplies peer timeouts (`3` over the Internet) |
 
-**Step 5: Vote from B.** Enter `Sara` / `Trabelsi` / Candidate B. B (follower) decrypts the browser envelope, **re-encrypts it for the leader's public key**, and forwards it over Wi-Fi. The message says "Vote forwarded to the leader and recorded in block #2".
+**Why the key is an env var:** Render's free disk is wiped at every restart. With the key in a secret, a restarted node keeps its identity, and its blockchain is downloaded again from its peers (the availability mechanism). Without it, a restarted teacher would get a new key, and the other nodes would refuse it, because the first teacher key a node sees is pinned.
 
-**Step 6: Check it on A.** A shows block #2 and 2 votes in total. Both pages show identical results and the same last hash ("In sync: yes").
+**Limits of the free plan:** the nodes ping each other every 3 s, so they never sleep. 5 always-on services use the 750 free hours a month in about 6 days. If all 5 restart at the same time (for example after a redeploy), the chain is lost, because no peer still holds it. A paid plan with a persistent disk (`DATA_DIR`) avoids that. There is no login: anyone with the teacher URL can publish.
 
-**Step 7: Show the encrypted blockchain data.** Open `node_data_5000\blockchain.json` in Notepad, or:
-
-```powershell
-Get-Content node_data_5000\blockchain.json
-```
-
-```powershell
-Select-String -Path node_data_5000\blockchain.json -Pattern "Ali","Candidate"
-```
-
-The second command finds nothing. Each block holds only `donnees` (AES ciphertext), `nonce`, and `cles` (the AES key wrapped by RSA once per node).
-
-**Step 8: Decrypt with each node's private key.** On A's page (`127.0.0.1`), click **Decrypt** on block #1. The output shows:
-* `step_1_rsa`: A's **private** key unwraps the 256-bit AES key from `cles["node_A-id"]`.
-* `step_2_aes`: that AES key decrypts and authenticates `donnees`.
-* `plaintext_vote`: the original vote.
-
-Do the same on B's page. B uses **its own** key entry and private key, and gets the same vote. Neither private key ever left its computer.
-
-**Step 9: Try to vote twice.** Vote again as `ali` / `BEN SALAH`, with any candidate. Result: `Duplicate vote: ... has already voted.` Names are normalized (case, extra spaces, accents) before comparison. The leader decrypts the existing blocks to perform this check.
-
-**Step 10: Tamper with a stored block.** On B, open `node_data_5000\blockchain.json`, change one character inside a `"donnees"` value of block 1, and save. Within 3 s B's page shows:
-* a red **✘ INVALID** badge: `Block 1: stored hash does not match the recalculated SHA-256 hash`
-* results blocked: "The blockchain is invalid, so the results cannot be trusted"
-* votes refused on that node until repair
-
-Variant: also replace that block's `"hash"` with a recalculated value. Block 2's link then breaks: `previous_hash does not match the hash of block 1`.
-
-You can also edit a block from the page: click **Edit** on a row, change a field, and click **Save edited block**.
-
-Repair: click **Validate & repair**. The node downloads the peer's chain, validates every block, adopts it, and keeps a copy of the tampered file as `blockchain.corrupted-<date>.json`.
-
-### Extra: synchronization after a disconnection
-1. Stop B (Ctrl+C).
-2. Vote on A. The message says "follower offline: it will catch up later".
-3. Restart B. Within 3 s, B downloads the missing block and both show the same results.
-4. Stop A, then try to vote on B. The vote is **rejected** ("Leader unavailable"), so two different chains can never exist.
-
----
-
-## 8. API
-
+## API
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/` | frontend |
-| GET | `/health` | node status, role, chain tip, peer status |
-| GET | `/public-key` | this node's RSA public key + node ID |
-| POST | `/vote` | `{"envelope": …}` encrypted by the browser for this node |
-| POST | `/forward-vote` | internal: follower → leader, envelope encrypted for the leader |
-| POST | `/receive-block` | internal: leader → follower, new block |
-| GET | `/chain` | the full blockchain |
-| GET | `/validate` | re-read `blockchain.json` from disk and validate it; `?repair=1` also repairs from the peer |
-| POST | `/tamper` | demo: overwrite one stored block (only from 127.0.0.1) |
-| GET | `/results` | counts derived by decrypting every block |
-| GET | `/sync` | synchronize / repair from the peer |
-| GET | `/decrypt/<n>` | step-by-step decryption of block n (only from 127.0.0.1) |
+| GET | `/status` | actor, chain length/validity, peers online/offline |
+| GET | `/identity`, `/directory` | public identities (gossip) |
+| GET | `/chain` | raw blockchain |
+| GET | `/records` | records as this actor can decrypt them |
+| POST | `/publish` | teacher only: `{student_id, course, grade}` |
+| POST | `/receive-block` | block broadcast (fully validated) |
+| GET | `/validate` (`?repair=1`) | re-read the file, validate, repair from peers |
+| GET | `/sync` | adopt the longest valid chain now |
+| POST | `/tamper` | integrity demo: overwrite a stored block |
 
-## 9. How it works
-
-* **Block** = `index`, `timestamp`, `encrypted_vote`, `previous_hash`, `hash`. The hash is SHA-256 over deterministic JSON (sorted keys, no spaces). Each block stores the previous block's hash, which links the chain.
-* **Hybrid encryption**: AES-256-GCM encrypts the vote, because it is fast, handles any size, and detects tampering. RSA-OAEP-SHA256 encrypts only the 32-byte AES key, once per node, because RSA solves key distribution but is slow and limited to small data. A fresh AES key and nonce are used for every envelope.
-* **Node IDs** are `node_` + 8 hex digits of SHA-256(public key). The IDs do not depend on IP addresses, so a new DHCP address does not break decryption.
-* **Leader/follower**: only the leader writes blocks, and it pushes each block to the follower. Every 3 s each node checks its peer and downloads missing blocks. A valid chain is never replaced by a shorter one, and an invalid chain is never accepted.
-* **Counting**: no plaintext tally is stored. Results are recomputed by decrypting every block with the node's own private key.
-
-## Limitations
-
-* **Plain HTTP between the two nodes.** Vote contents are always inside encrypted envelopes. However, requests are not authenticated with TLS or signatures. `/receive-block` and `/forward-vote` only check the sender's IP, which can be spoofed on a shared network. A production system would use TLS and sign blocks with the leader's private key.
-* **Public keys are trusted on first use**: there is no certificate authority.
-* **The duplicate check is only by name.** It does not prove identity or prevent impersonation.
-* **Private keys are stored unencrypted** in `node_data_*`. Do not delete them: a new key cannot read old votes.
-* **Single leader, no consensus.** If the leader is offline, voting stops by design.
-* Flask's built-in development server is used.
-
-## Run both nodes on ONE computer (for testing)
-
-```powershell
-python app.py --host 127.0.0.1 --port 5000 --peer 127.0.0.1 --peer-port 5001
-```
-
-```powershell
-python app.py --host 127.0.0.1 --port 5001 --peer 127.0.0.1 --peer-port 5000
-```
-
-Each node uses its own `node_data_<port>` folder.
+Educational prototype: nodes talk over local HTTP, and private keys are stored unencrypted in `grades_data_<port>/`.

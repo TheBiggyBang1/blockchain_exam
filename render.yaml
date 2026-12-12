@@ -1,0 +1,108 @@
+# Render Blueprint: deploys the 5 nodes of the grades DApp as 5 web services.
+# Render dashboard -> New -> Blueprint -> pick this repository.
+#
+# Each service is an independent node (own blockchain copy, own RSA key, own web page).
+# They reach each other through their public https URLs listed in PEERS.
+# If Render gives a service a different URL (name already taken), update PEERS
+# in the "handous-grades-shared" environment group.
+#
+# NODE_PRIVATE_KEY (one per service) is asked for when the Blueprint is created.
+# Generate the 5 keys locally with:  python make_keys.py
+# Without it a node works, but gets a NEW identity at every restart, and the
+# other nodes refuse a "new" teacher (the first teacher key seen is pinned).
+
+envVarGroups:
+  - name: handous-grades-shared
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: PEER_TIMEOUT_SCALE
+        value: "3"
+      - key: PEERS
+        value: https://handous-grades-teacher.onrender.com,https://handous-grades-mehdi.onrender.com,https://handous-grades-sami.onrender.com,https://handous-grades-registrar.onrender.com,https://handous-grades-dean.onrender.com
+
+services:
+  - type: web
+    name: handous-grades-teacher
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /status
+    envVars:
+      - fromGroup: handous-grades-shared
+      - key: NODE_ROLE
+        value: teacher
+      - key: NODE_NAME
+        value: Eng. BAHRI Ala Eddine
+      - key: NODE_PRIVATE_KEY
+        sync: false
+
+  - type: web
+    name: handous-grades-mehdi
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /status
+    envVars:
+      - fromGroup: handous-grades-shared
+      - key: NODE_ROLE
+        value: student
+      - key: NODE_NAME
+        value: Mehdi Handous
+      - key: NODE_PRIVATE_KEY
+        sync: false
+
+  - type: web
+    name: handous-grades-sami
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /status
+    envVars:
+      - fromGroup: handous-grades-shared
+      - key: NODE_ROLE
+        value: student
+      - key: NODE_NAME
+        value: Sami
+      - key: NODE_PRIVATE_KEY
+        sync: false
+
+  - type: web
+    name: handous-grades-registrar
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /status
+    envVars:
+      - fromGroup: handous-grades-shared
+      - key: NODE_ROLE
+        value: registrar
+      - key: NODE_NAME
+        value: Registrar
+      - key: NODE_PRIVATE_KEY
+        sync: false
+
+  - type: web
+    name: handous-grades-dean
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /status
+    envVars:
+      - fromGroup: handous-grades-shared
+      - key: NODE_ROLE
+        value: dean
+      - key: NODE_NAME
+        value: Dean
+      - key: NODE_PRIVATE_KEY
+        sync: false

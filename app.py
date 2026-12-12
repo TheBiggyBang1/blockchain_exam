@@ -1,31 +1,40 @@
 """
 =====================================================================
- Blockchain Voting - an educational two-node prototype
+ Web3 DApp for student grades management  (Blockchain practical exam)
 =====================================================================
-The SAME file runs on both computers. Only the command-line IPs change:
+Every actor runs the SAME file on its own port, with its own blockchain:
 
-    Computer A:  python app.py --host 192.168.1.10 --peer 192.168.1.11
-    Computer B:  python app.py --host 192.168.1.11 --peer 192.168.1.10
+    python app.py --port 5000 --role teacher   --name "Eng. Teacher"
+    python app.py --port 5001 --role student   --name "Your Full Name"
+    python app.py --port 5002 --role student   --name "Sami"
+    python app.py --port 5003 --role registrar --name "Registrar"
+    python app.py --port 5004 --role dean      --name "Dean"
 
-File layout:
-  1. Hybrid encryption (AES-256-GCM + RSA-OAEP): the "digital envelope"
-  2. Blockchain: blocks linked by SHA-256 hashes
-  3. Node: keys, peer networking, voting, duplicate check, counting
-  4. Flask API
-  5. Start-up
+(or simply:  powershell -ExecutionPolicy Bypass -File start_nodes.ps1 -FullName "Your Full Name")
 
-THIS IS A TEACHING PROTOTYPE, NOT A REAL ELECTION SYSTEM.
-Known limitations (also listed in README.md):
-  * The two nodes talk over plain HTTP. Votes travel inside encrypted
-    envelopes, but the HTTP requests themselves are not authenticated (no TLS).
-  * "Same first + last name" is not a real voter identity check.
-  * Private keys are stored unencrypted in the node's data folder.
+THE THREE PILLARS
+  Confidentiality - each grade record holds two hybrid envelopes (AES-256-GCM
+      data + AES key wrapped with RSA-OAEP for each authorised reader):
+        info  = {student, course}         -> teacher, the student, registrar, dean
+        grade = {student, course, grade}  -> teacher, the student, registrar
+      The other student is in neither list: on its node the record is
+      unreadable ciphertext. The dean can open "info" but not "grade".
+  Integrity - every block is protected four ways: SHA-256 hash of its content,
+      proof of work (hash must start with 0000), the link to the previous
+      block's hash, and the TEACHER'S RSA DIGITAL SIGNATURE on each grade
+      (so a grade cannot be forged or attributed to a false author).
+      Invalid blocks are refused; a modified local chain is detected.
+  Availability - 5 independent nodes, each with a full copy. If a node stops,
+      the others keep working; when it restarts it downloads the up-to-date
+      chain (consensus rule: adopt the LONGEST VALID chain).
+
+Sections: 1. crypto  2. transactions & blocks (PoW)  3. blockchain storage
+          4. node (directory of actors, sync, publishing, views)  5. Flask API  6. start-up
 """
 
 import argparse
 import base64
 import hashlib
-import ipaddress
 import json
 import logging
 import os
@@ -38,53 +47,58 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from flask import Flask, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
-# The candidates. Both nodes run the same code, so both have the same list.
-# The browser receives it through /health, so the form always matches.
-CANDIDATES = ["Candidate A", "Candidate B", "Candidate C"]
-
+ROLES = ("teacher", "student", "registrar", "dean")
+DIFFICULTY = 4                      # proof of work: the hash must start with "0000"
+TARGET = "0" * DIFFICULTY
 SYNC_INTERVAL_SECONDS = 3
+# Multiplies every peer timeout: 1 on localhost, larger over the Internet (e.g. 3 on Render).
+PEER_TIMEOUT_SCALE = float(os.environ.get("PEER_TIMEOUT_SCALE", "1"))
+DEFAULT_PORTS = "5000,5001,5002,5003,5004"
 
 
 def log(message):
-    print(time.strftime("[%H:%M:%S]"), message, flush=True)
+    print(time.strftime("[%Y-%m-%d %H:%M:%S]"), message, flush=True)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def canonical(obj):
+    """Deterministic JSON bytes: same object -> same bytes on every node (needed for hashes and signatures)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def normalize(text):
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(text.casefold().split())
 
 
 # =====================================================================
-# 1. HYBRID ENCRYPTION - the digital envelope
+# 1. CRYPTOGRAPHY
 # =====================================================================
-# Goal: a vote that BOTH nodes, and nobody else, can read.
-#
-#  * AES (symmetric) is fast and encrypts data of any size, but sender and
-#    receiver must share the same secret key. How do we deliver that key?
-#  * RSA (asymmetric) solves key delivery: anyone can encrypt with a PUBLIC
-#    key, only the owner of the matching PRIVATE key can decrypt. But RSA is
-#    slow and can only encrypt ~190 bytes (RSA-2048 with OAEP/SHA-256).
-#
-# Hybrid encryption uses each algorithm for what it does best:
-#   1. Generate a fresh random 256-bit AES key and a fresh 96-bit nonce.
-#   2. Encrypt the vote with AES-256-GCM                       -> "donnees"
-#      (GCM adds an authentication tag: any modification of the ciphertext
-#      makes decryption fail, so tampering is detected).
-#   3. Encrypt ("wrap") the small AES key once per recipient with that
-#      recipient's RSA public key (RSA-OAEP + SHA-256)          -> "cles"
-#   4. The envelope is {"donnees", "nonce", "cles"}.
-# To open it, a recipient unwraps the AES key with its RSA PRIVATE key, then
-# decrypts "donnees" with AES. This is the same idea as the Ali / Scolarite
-# exercise, with the two nodes as the two authorised recipients.
+# Hybrid encryption (confidentiality): AES-256-GCM encrypts the data (fast,
+# any size, detects modification); the random AES key is then encrypted with
+# the RSA public key of EACH authorised reader (RSA-OAEP/SHA-256). Only a
+# reader holding the matching RSA private key can recover the AES key.
+# Digital signature (integrity + authenticity): the teacher signs each grade
+# with its RSA private key (RSA-PSS/SHA-256); every node verifies it with the
+# teacher's public key, so nobody else can publish or alter a grade.
 
-OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(), label=None)
+OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH)
 
 
 class EnvelopeError(Exception):
-    """The envelope is malformed, not addressed to us, or was tampered with."""
+    pass
 
 
 def b64e(data):
@@ -96,36 +110,34 @@ def b64d(text):
 
 
 def public_key_to_pem(public_key):
-    return public_key.public_bytes(
-        serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+    return public_key.public_bytes(serialization.Encoding.PEM,
+                                   serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
 
 
-def generate_rsa_keypair(private_path, public_path):
-    """Create an RSA-2048 key pair and save both halves as PEM files.
-    The private key never leaves this computer; only the public key is shared."""
+def generate_rsa_keypair(private_path):
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     with open(private_path, "wb") as f:
-        f.write(private_key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption()))
-    with open(public_path, "w", encoding="ascii") as f:
-        f.write(public_key_to_pem(private_key.public_key()))
+        f.write(private_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()))
     return private_key
 
 
 def load_private_key(path):
-    """Read this node's RSA private key from its PEM file."""
     with open(path, "rb") as f:
-        key = serialization.load_pem_private_key(f.read(), password=None)
+        return private_key_from_pem(f.read())
+
+
+def private_key_from_pem(pem):
+    if isinstance(pem, str):
+        # Env vars may hold the PEM on one line with literal "\n" (hosting dashboards).
+        pem = pem.strip().replace("\\n", "\n").encode("ascii")
+    key = serialization.load_pem_private_key(pem, password=None)
     if not isinstance(key, rsa.RSAPrivateKey):
         raise ValueError("not an RSA private key")
     return key
 
 
 def load_public_key(pem):
-    """Parse an RSA public key from PEM text (e.g. the peer's key received over Wi-Fi)."""
     if isinstance(pem, str):
         pem = pem.encode("ascii")
     key = serialization.load_pem_public_key(pem)
@@ -135,220 +147,254 @@ def load_public_key(pem):
 
 
 def node_id_for(public_key):
-    """A node's name is 'node_' + the first 8 hex digits of SHA-256(public key).
-    It comes from the key itself, so both computers compute the same name, and
-    it does not change if the Wi-Fi gives the computer another IP address."""
-    der = public_key.public_bytes(serialization.Encoding.DER,
-                                  serialization.PublicFormat.SubjectPublicKeyInfo)
-    return "node_" + hashlib.sha256(der).hexdigest()[:8]
+    """Node/actor ID = 'node_' + first 10 hex digits of SHA-256(public key)."""
+    der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return "node_" + hashlib.sha256(der).hexdigest()[:10]
 
 
 def create_envelope(message, recipients):
-    """Encrypt `message` so that every recipient in {name: rsa_public_key} can read it."""
-    if isinstance(message, str):
-        message = message.encode("utf-8")
-    aes_key = AESGCM.generate_key(bit_length=256)   # fresh key for EVERY envelope
-    nonce = os.urandom(12)                           # fresh nonce: never reused with a key
+    """Encrypt `message` (bytes) for every {name: rsa_public_key} recipient."""
+    aes_key = AESGCM.generate_key(bit_length=256)    # fresh key per envelope
+    nonce = os.urandom(12)                            # fresh nonce per envelope
     donnees = AESGCM(aes_key).encrypt(nonce, message, None)
-    cles = {name: b64e(public_key.encrypt(aes_key, OAEP))
-            for name, public_key in recipients.items()}
+    cles = {name: b64e(pub.encrypt(aes_key, OAEP)) for name, pub in recipients.items()}
     return {"donnees": b64e(donnees), "nonce": b64e(nonce), "cles": cles}
 
 
-def envelope_is_well_formed(envelope):
-    return (isinstance(envelope, dict)
-            and set(envelope) == {"donnees", "nonce", "cles"}
-            and isinstance(envelope["donnees"], str) and 0 < len(envelope["donnees"]) <= 20000
-            and isinstance(envelope["nonce"], str) and 0 < len(envelope["nonce"]) <= 100
-            and isinstance(envelope["cles"], dict) and 0 < len(envelope["cles"]) <= 10
-            and all(isinstance(name, str) and isinstance(key, str) and 0 < len(key) <= 2000
-                    for name, key in envelope["cles"].items()))
+def envelope_ok(env):
+    return (isinstance(env, dict) and set(env) == {"donnees", "nonce", "cles"}
+            and isinstance(env["donnees"], str) and isinstance(env["nonce"], str)
+            and isinstance(env["cles"], dict) and env["cles"]
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in env["cles"].items()))
 
 
-def open_envelope(envelope, recipient_name, private_key):
-    """Return the plaintext bytes, or raise EnvelopeError."""
-    if not envelope_is_well_formed(envelope):
+def open_envelope(env, recipient_id, private_key):
+    if not envelope_ok(env):
         raise EnvelopeError("malformed envelope")
-    if recipient_name not in envelope["cles"]:
-        raise EnvelopeError(f"envelope has no key for {recipient_name}")
+    if recipient_id not in env["cles"]:
+        raise EnvelopeError("not an authorised reader")
     try:
-        # Step 1 (RSA): unwrap the AES key with OUR private key.
-        aes_key = private_key.decrypt(b64d(envelope["cles"][recipient_name]), OAEP)
-        # Step 2 (AES): decrypt and authenticate the data.
-        return AESGCM(aes_key).decrypt(b64d(envelope["nonce"]), b64d(envelope["donnees"]), None)
+        aes_key = private_key.decrypt(b64d(env["cles"][recipient_id]), OAEP)     # RSA step
+        return AESGCM(aes_key).decrypt(b64d(env["nonce"]), b64d(env["donnees"]), None)  # AES step
     except InvalidTag:
-        raise EnvelopeError("AES-GCM authentication failed: the encrypted data was modified") from None
+        raise EnvelopeError("AES-GCM authentication failed (data modified)") from None
     except ValueError as e:
         raise EnvelopeError(f"cannot decrypt ({e})") from None
 
 
-# =====================================================================
-# 2. BLOCKCHAIN
-# =====================================================================
-# A BLOCK is one record of the ledger. Here each block holds ONE encrypted vote:
-#   index           position in the chain (0 = genesis block)
-#   timestamp       when the leader created it (UTC, ISO-8601 text)
-#   encrypted_vote  the hybrid envelope (never a plaintext name or candidate)
-#   previous_hash   the hash of the block just before it
-#   hash            SHA-256 of the four fields above
-#
-# HOW BLOCKS ARE LINKED: each block stores the hash of its predecessor, and
-# its own hash covers that value. Change one character of block 3 and its
-# recalculated hash no longer matches the stored one; "fix" the stored hash
-# and block 4's previous_hash no longer matches. validate_chain() finds both.
-#
-# There is no mining / Proof-of-Work: only the leader writes blocks, so two
-# writers never compete and there is nothing to settle.
+def sign(private_key, data):
+    return b64e(private_key.sign(data, PSS, hashes.SHA256()))
 
-BLOCK_FIELDS = {"index", "timestamp", "encrypted_vote", "previous_hash", "hash"}
+
+def verify_signature(public_key, data, signature_b64):
+    try:
+        public_key.verify(b64d(signature_b64), data, PSS, hashes.SHA256())
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+# =====================================================================
+# 2. TRANSACTIONS AND BLOCKS (proof of work)
+# =====================================================================
+# A grade TRANSACTION:
+#   type              "GRADE"
+#   record_id         SHA-256("grade|student|course"): lets EVERY node enforce
+#                     "one grade per student per course" without reading it
+#   info              envelope {student, course}        (teacher, student, registrar, dean)
+#   grade             envelope {student, course, grade} (teacher, student, registrar)
+#   author_id/author_name/author_public_key   who published it (must be the teacher)
+#   published_at      time of publication
+#   signature         teacher's RSA-PSS signature over all the fields above
+#
+# A BLOCK: index, timestamp, transactions, previous_hash, nonce, hash.
+#   hash = SHA-256(index|timestamp|previous_hash|SHA-256(transactions)|nonce)
+#   Proof of work: increase the nonce until the hash starts with "0000"
+#   (~65,000 attempts on average). Changing anything in a block changes its
+#   hash, which then no longer starts with 0000 and no longer matches the
+#   next block's previous_hash.
+
+TX_FIELDS = {"type", "record_id", "info", "grade", "author_id", "author_name",
+             "author_public_key", "published_at", "signature"}
+BLOCK_FIELDS = {"index", "timestamp", "transactions", "previous_hash", "nonce", "hash"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
-GENESIS_TIMESTAMP = "2026-01-01T00:00:00+00:00"
 
 
-def block_problem(block):
-    """Return a description of what is wrong with a block's structure, or None."""
-    if not isinstance(block, dict) or set(block) != BLOCK_FIELDS:
-        return "a block must have exactly the fields " + ", ".join(sorted(BLOCK_FIELDS))
-    if type(block["index"]) is not int or block["index"] < 1:
-        return "index must be a positive integer"
-    if not isinstance(block["timestamp"], str):
-        return "timestamp must be text"
-    for field in ("previous_hash", "hash"):
-        if not isinstance(block[field], str) or not HEX64.fullmatch(block[field]):
-            return f"{field} must be 64 hexadecimal characters"
-    if not envelope_is_well_formed(block["encrypted_vote"]):
-        return "encrypted_vote is not a valid hybrid envelope"
+def record_id_for(student, course):
+    return hashlib.sha256(("grade|" + normalize(student) + "|" + normalize(course)).encode("utf-8")).hexdigest()
+
+
+def tx_problem(tx, teacher_id):
+    """Why a transaction must be refused, or None if it is valid."""
+    if not isinstance(tx, dict) or set(tx) != TX_FIELDS:
+        return "a transaction must have exactly the fields " + ", ".join(sorted(TX_FIELDS))
+    if tx["type"] != "GRADE":
+        return "unknown transaction type"
+    if not isinstance(tx["record_id"], str) or not HEX64.fullmatch(tx["record_id"]):
+        return "record_id must be a SHA-256 hex digest"
+    if not envelope_ok(tx["info"]) or not envelope_ok(tx["grade"]):
+        return "the encrypted fields are malformed"
+    if not all(isinstance(tx[k], str) for k in ("author_id", "author_name", "author_public_key",
+                                                 "published_at", "signature")):
+        return "author fields must be text"
+    try:
+        author_key = load_public_key(tx["author_public_key"])
+    except Exception:
+        return "the author's public key is invalid"
+    if node_id_for(author_key) != tx["author_id"]:
+        return "author_id does not match the author's public key (false author)"
+    if teacher_id is None:
+        return "the teacher's identity is not known yet"
+    if tx["author_id"] != teacher_id:
+        return f"published by {tx['author_name']} ({tx['author_id']}), who is not the teacher: refused"
+    unsigned = {k: v for k, v in tx.items() if k != "signature"}
+    if not verify_signature(author_key, canonical(unsigned), tx["signature"]):
+        return "INVALID DIGITAL SIGNATURE: the grade was modified or forged after the teacher signed it"
     return None
 
 
+def tx_digest(transactions):
+    return hashlib.sha256(canonical(transactions)).hexdigest()
+
+
+def calculate_hash(block):
+    header = f'{block["index"]}|{block["timestamp"]}|{block["previous_hash"]}|{tx_digest(block["transactions"])}|'
+    return hashlib.sha256((header + str(block["nonce"])).encode("utf-8")).hexdigest()
+
+
+def mine_block(index, timestamp, transactions, previous_hash):
+    """Proof of work: try nonce = 0, 1, 2, ... until the hash starts with TARGET."""
+    header = f"{index}|{timestamp}|{previous_hash}|{tx_digest(transactions)}|"
+    nonce = 0
+    while True:
+        digest = hashlib.sha256((header + str(nonce)).encode("utf-8")).hexdigest()
+        if digest.startswith(TARGET):
+            return {"index": index, "timestamp": timestamp, "transactions": transactions,
+                    "previous_hash": previous_hash, "nonce": nonce, "hash": digest}
+        nonce += 1
+
+
+# Fixed content -> every node mines the identical genesis block.
+GENESIS = mine_block(0, "2026-01-01T00:00:00+00:00", [], "0" * 64)
+
+
+def validate_chain(chain, teacher_id):
+    """Check every block (fields, hash, proof of work, signatures, uniqueness, links).
+    Returns (is_valid, explanation)."""
+    if not isinstance(chain, list) or not chain:
+        return False, "the blockchain is empty or is not a list"
+    if chain[0] != GENESIS:
+        return False, "Block 0: the genesis block is not the expected genesis block"
+    seen_records = set()
+    for i in range(1, len(chain)):
+        block, previous = chain[i], chain[i - 1]
+        if not isinstance(block, dict) or set(block) != BLOCK_FIELDS:
+            return False, f"Block {i}: a block must have exactly the fields " + ", ".join(sorted(BLOCK_FIELDS))
+        if (type(block["index"]) is not int or type(block["nonce"]) is not int
+                or not isinstance(block["timestamp"], str) or not isinstance(block["transactions"], list)
+                or not block["transactions"] or not isinstance(block["previous_hash"], str)
+                or not isinstance(block["hash"], str)):
+            return False, f"Block {i}: a field has the wrong type"
+        if block["index"] != i:
+            return False, f"Block {i}: index says {block['index']}"
+        if block["hash"] != calculate_hash(block):
+            return False, f"Block {i}: stored hash does not match the recalculated SHA-256 hash (the block was modified)"
+        if not block["hash"].startswith(TARGET):
+            return False, f"Block {i}: invalid proof of work (the hash does not start with {TARGET})"
+        for tx in block["transactions"]:
+            problem = tx_problem(tx, teacher_id)
+            if problem:
+                return False, f"Block {i}: {problem}"
+            if tx["record_id"] in seen_records:
+                return False, f"Block {i}: this student already has a grade for this course (a grade cannot be replaced)"
+            seen_records.add(tx["record_id"])
+        if block["previous_hash"] != previous["hash"]:
+            return False, f"Block {i}: previous_hash does not match the hash of block {i - 1} (broken link)"
+    return True, f"valid chain of {len(chain)} blocks (proof of work difficulty {DIFFICULTY})"
+
+
+# =====================================================================
+# 3. BLOCKCHAIN STORAGE (one JSON file per node)
+# =====================================================================
 class Blockchain:
-    def __init__(self, path):
+    def __init__(self, path, teacher_id_fn):
         self.path = path
-        self.lock = threading.RLock()   # one writer at a time (votes, sync, reload)
+        self.teacher_id_fn = teacher_id_fn
+        self.lock = threading.RLock()
         self.chain = []
         self.valid, self.status = False, "not loaded"
         if not os.path.exists(path):
-            self.chain = [self.create_genesis_block()]
+            self.chain = [GENESIS]
             self.save()
         self.reload_from_disk()
 
-    @staticmethod
-    def calculate_hash(block):
-        # Deterministic JSON: sorted keys, no spaces. Both computers produce the
-        # exact same bytes for the same block, so they compute the same hash.
-        content = {k: block[k] for k in ("index", "timestamp", "encrypted_vote", "previous_hash")}
-        serialized = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    def validate(self, chain):
+        return validate_chain(chain, self.teacher_id_fn())
 
-    @staticmethod
-    def make_block(index, timestamp, encrypted_vote, previous_hash):
-        block = {"index": index, "timestamp": timestamp,
-                 "encrypted_vote": encrypted_vote, "previous_hash": previous_hash}
-        block["hash"] = Blockchain.calculate_hash(block)
-        return block
-
-    @staticmethod
-    def create_genesis_block():
-        # Fixed content -> both computers create the identical first block.
-        return Blockchain.make_block(0, GENESIS_TIMESTAMP, "GENESIS", "0" * 64)
-
-    @staticmethod
-    def validate_chain(chain):
-        """Check every block and every link. Returns (is_valid, explanation)."""
-        if not isinstance(chain, list) or not chain:
-            return False, "the blockchain is empty or is not a list"
-        if chain[0] != Blockchain.create_genesis_block():
-            return False, "Block 0: the genesis block is not the expected genesis block"
-        for i in range(1, len(chain)):
-            block, previous = chain[i], chain[i - 1]
-            problem = block_problem(block)
-            if problem:
-                return False, f"Block {i}: {problem}"
-            if block["index"] != i:
-                return False, f"Block {i}: index says {block['index']}"
-            if block["hash"] != Blockchain.calculate_hash(block):
-                return False, (f"Block {i}: stored hash does not match the recalculated "
-                               "SHA-256 hash (the block content was modified)")
-            if block["previous_hash"] != previous["hash"]:
-                return False, f"Block {i}: previous_hash does not match the hash of block {i - 1} (broken link)"
-        return True, f"valid chain of {len(chain)} blocks"
+    def revalidate(self):
+        with self.lock:
+            self.valid, self.status = self.validate(self.chain)
 
     def get_chain(self):
         with self.lock:
             return list(self.chain)
 
     def tip(self):
-        """(length, hash of the last block) - a cheap way to compare two chains."""
         with self.lock:
-            chain = self.chain
-            last = chain[-1] if chain else None
-            return len(chain), (last.get("hash", "") if isinstance(last, dict) else "")
+            last = self.chain[-1] if self.chain else None
+            return len(self.chain), (last.get("hash", "") if isinstance(last, dict) else "")
 
-    def new_block(self, encrypted_vote):
-        """Build (but do not add) the next block. Call while holding self.lock."""
-        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        return self.make_block(len(self.chain), timestamp, encrypted_vote, self.chain[-1]["hash"])
+    def record_ids(self):
+        with self.lock:
+            return {tx.get("record_id") for b in self.chain[1:] if isinstance(b, dict)
+                    for tx in b.get("transactions", []) if isinstance(tx, dict)}
 
     def add_block(self, block):
-        """Validate one new block against our chain, append it and save. Returns (ok, message)."""
+        """Validate a new block on top of our chain, then append and save. Returns (ok, message)."""
         with self.lock:
             if not self.valid:
-                return False, "the local blockchain is invalid; repair it with /sync first"
-            problem = block_problem(block)
-            if problem:
-                return False, f"invalid block: {problem}"
-            expected = len(self.chain)
-            if block["index"] < expected:
+                return False, "the local blockchain is invalid; repair it first"
+            if not isinstance(block, dict) or type(block.get("index")) is not int:
+                return False, "invalid block"
+            n = len(self.chain)
+            if block["index"] < n:
                 if self.chain[block["index"]] == block:
                     return True, f"block {block['index']} already present"
                 return False, f"conflicting block at index {block['index']}"
-            if block["index"] > expected:
-                return False, f"missing blocks: expected index {expected}, received {block['index']}"
-            if block["previous_hash"] != self.chain[-1]["hash"]:
-                return False, "invalid block: previous_hash does not match our last block"
-            if block["hash"] != self.calculate_hash(block):
-                return False, "invalid block: hash does not match its content"
+            if block["index"] > n:
+                return False, f"missing blocks: expected index {n}, received {block['index']}"
+            ok, message = self.validate(self.chain + [block])
+            if not ok:
+                return False, f"block refused: {message}"
             self.chain.append(block)
             self.save()
-            return True, f"block {expected} added"
+            return True, f"block {n} added"
 
-    def synchronize_chain(self, remote_chain, authoritative):
-        """Consider replacing our chain with a peer's chain.
-        authoritative=True means the peer is the leader, whose valid chain wins.
-        Returns (ok, changed, message)."""
-        remote_valid, why = self.validate_chain(remote_chain)
-        if not remote_valid:
-            return False, False, f"rejected the peer's chain because it is invalid: {why}"
+    def adopt_if_better(self, remote):
+        """Consensus rule: adopt the remote chain if it is VALID and LONGER than ours
+        (or if ours is invalid). Returns (changed, message)."""
+        ok, why = self.validate(remote)
+        if not ok:
+            return False, f"peer chain refused: {why}"
         with self.lock:
-            local = self.chain
-            if self.valid and remote_chain == local:
-                return True, False, "already synchronized"
+            if self.valid and len(remote) <= len(self.chain):
+                return False, "our chain is already the longest valid chain"
             if not self.valid:
-                reason = "the local chain was invalid"
                 self.backup_corrupted_file()
-            elif len(remote_chain) > len(local) and remote_chain[:len(local)] == local:
-                reason = f"downloaded {len(remote_chain) - len(local)} missing block(s)"
-            elif authoritative and len(remote_chain) >= len(local):
-                reason = "the leader's chain is authoritative"
-            else:
-                # Never let a SHORTER chain erase blocks we hold (e.g. a leader
-                # that lost its file). The leader recovers from us instead.
-                return False, False, "kept the local chain: the peer's chain is shorter or conflicts with it"
-            self.chain = remote_chain
-            self.valid, self.status = self.validate_chain(self.chain)
+            reason = "local chain was invalid" if not self.valid else f"{len(remote) - len(self.chain)} new block(s)"
+            self.chain = remote
+            self.valid, self.status = self.validate(self.chain)
             self.save()
-            return True, True, f"chain replaced ({reason}); now {len(self.chain)} blocks"
+            return True, f"adopted the longest valid chain ({reason}); now {len(self.chain)} blocks"
 
-    # ---- persistence: the JSON file on disk IS the local copy of the ledger
     def save(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.chain, f, indent=2)   # indented so students can read/edit it
-        os.replace(tmp, self.path)               # atomic: never a half-written file
+            json.dump(self.chain, f, indent=2)
+        os.replace(tmp, self.path)
 
     def reload_from_disk(self):
-        """Re-read blockchain.json and validate it. If someone edits the file by hand,
-        the next validation (every few seconds from the web page) detects it."""
+        """Re-read blockchain.json: a hand-made modification is detected at the next validation."""
         with self.lock:
             try:
                 with open(self.path, encoding="utf-8") as f:
@@ -357,7 +403,7 @@ class Blockchain:
                 self.valid, self.status = False, f"blockchain file missing or unreadable ({e.__class__.__name__})"
                 return self.valid, self.status
             self.chain = data if isinstance(data, list) else []
-            self.valid, self.status = self.validate_chain(self.chain)
+            self.valid, self.status = self.validate(self.chain)
             return self.valid, self.status
 
     def backup_corrupted_file(self):
@@ -368,304 +414,284 @@ class Blockchain:
 
 
 # =====================================================================
-# 3. NODE: keys, peer networking, voting, counting
+# 4. NODE: identity, directory of actors, synchronisation, publishing, views
 # =====================================================================
-# HOW THE TWO NODES SYNCHRONIZE
-#  * Leader = the node with the lowest (IP, port). Both computers compare the
-#    same two values, so they always agree without any election protocol.
-#  * Only the leader adds blocks. A follower forwards votes to the leader.
-#  * After adding a block the leader pushes it to the follower (/receive-block).
-#  * Every few seconds each node asks its peer for /health. If the chains
-#    differ, the follower downloads the leader's chain (/chain), validates
-#    every block and adopts it. This recovers blocks missed while offline.
-#  * If the leader is offline, votes are REJECTED instead of letting the
-#    follower write blocks; this avoids two conflicting chains.
-
 class PeerUnavailable(Exception):
     pass
 
 
-class VoteError(Exception):
+class AppError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
 
 
-# Ignore any system proxy: the peer is on the local network.
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def normalize_name(text):
-    """'  Ali   BEN SALAH ' -> 'ali ben salah' (also removes accents: 'é' -> 'e')."""
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    return " ".join(text.casefold().split())
-
-
-def parse_vote(plaintext):
-    """Decrypted bytes -> clean vote dict, or raise VoteError."""
-    try:
-        data = json.loads(plaintext.decode("utf-8"))
-    except ValueError:
-        raise VoteError("the decrypted vote is not valid JSON") from None
-    if not isinstance(data, dict):
-        raise VoteError("the vote must be a JSON object")
-    first, last, candidate = data.get("first_name"), data.get("last_name"), data.get("candidate")
-    if not isinstance(first, str) or not isinstance(last, str) or not first.strip() or not last.strip():
-        raise VoteError("first name and last name are required")
-    if len(first) > 60 or len(last) > 60:
-        raise VoteError("names are limited to 60 characters")
-    if candidate not in CANDIDATES:
-        raise VoteError(f"invalid candidate: {candidate!r}")
-    return {"first_name": " ".join(first.split()), "last_name": " ".join(last.split()),
-            "candidate": candidate}
-
-
-def voter_key(vote):
-    return normalize_name(vote["first_name"]) + "|" + normalize_name(vote["last_name"])
-
-
 class Node:
-    def __init__(self, host, port, peer, peer_port, data_dir):
-        try:
-            me, other = (ipaddress.ip_address(host), port), (ipaddress.ip_address(peer), peer_port)
-            self.is_leader = me < other
-        except (ValueError, TypeError):
-            raise SystemExit("ERROR: --host and --peer must be IP addresses of the same kind, e.g. 192.168.1.10")
-        if me == other:
-            raise SystemExit("ERROR: this node and its peer must have a different IP (or port)")
-        self.host, self.port, self.peer, self.peer_port = host, port, peer, peer_port
-        self.role = "leader" if self.is_leader else "follower"
+    def __init__(self, host, port, role, name, peers, data_dir, public_url=None, private_key_pem=None):
+        self.host, self.port, self.role, self.name = host, port, role, name
+        self.url = public_url or f"http://{host}:{port}"
+        self.peers = peers
         os.makedirs(data_dir, exist_ok=True)
-        self.data_dir = data_dir
-        self._load_or_create_keys()
-        self.blockchain = Blockchain(os.path.join(data_dir, "blockchain.json"))
-        self.peer_online, self.peer_info, self.peer_last_seen = False, {}, None
-        self.config_warning = None
-        self._decrypted = {}   # cache: block hash -> decrypted vote (or None)
-
-    # ---------------------------------------------------------- keys
-    def _load_or_create_keys(self):
-        private_path = os.path.join(self.data_dir, "private_key.pem")
-        public_path = os.path.join(self.data_dir, "public_key.pem")
-        self.peer_key_path = os.path.join(self.data_dir, "peer_public_key.pem")
-        if not os.path.exists(private_path):
-            log("First start: generating this node's RSA-2048 key pair")
-            generate_rsa_keypair(private_path, public_path)
-        try:
-            self.private_key = load_private_key(private_path)
-        except (OSError, ValueError, TypeError) as e:
-            raise SystemExit(
-                f"ERROR: the private key file {private_path} is corrupted ({e}).\n"
-                "Restore it from a backup. If you delete it, a NEW key is generated and this\n"
-                "node can no longer decrypt the votes already stored on the blockchain.")
-        self.public_key = self.private_key.public_key()
-        with open(public_path, "w", encoding="ascii") as f:   # always re-derived from the private key
-            f.write(public_key_to_pem(self.public_key))
-        self.node_id = node_id_for(self.public_key)
-        self.peer_public_key, self.peer_node_id = None, None
-        if os.path.exists(self.peer_key_path):
+        if private_key_pem:
+            # Hosted deployment (e.g. Render): the disk is wiped on restart, so the
+            # key comes from a secret env var and the node keeps the same identity.
             try:
-                with open(self.peer_key_path, encoding="ascii") as f:
-                    self._set_peer_key(load_public_key(f.read()), save=False)
-            except Exception as e:
-                log(f"Ignoring the damaged {self.peer_key_path} ({e}); the key will be fetched again")
+                self.private_key = private_key_from_pem(private_key_pem)
+            except (ValueError, TypeError) as e:
+                raise SystemExit(f"ERROR: NODE_PRIVATE_KEY is not a valid RSA private key ({e}).")
+            log("Identity: RSA private key loaded from the NODE_PRIVATE_KEY environment variable")
+        else:
+            key_path = os.path.join(data_dir, "private_key.pem")
+            if not os.path.exists(key_path):
+                log("First start: generating this actor's RSA-2048 key pair")
+                generate_rsa_keypair(key_path)
+            try:
+                self.private_key = load_private_key(key_path)
+            except (OSError, ValueError, TypeError) as e:
+                raise SystemExit(f"ERROR: {key_path} is corrupted ({e}). Restore it or delete the data folder.")
+        self.public_key = self.private_key.public_key()
+        self.node_id = node_id_for(self.public_key)
 
-    def _set_peer_key(self, key, save=True):
-        if node_id_for(key) == self.node_id:
-            raise ValueError("the peer sent OUR OWN public key - check --peer")
-        self.peer_public_key, self.peer_node_id = key, node_id_for(key)
-        if save:
-            with open(self.peer_key_path, "w", encoding="ascii") as f:
-                f.write(public_key_to_pem(key))
+        # Directory of actors: node_id -> {node_id, role, name, url, public_key}
+        self.directory_path = os.path.join(data_dir, "directory.json")
+        self.directory = {}
+        self._dir_lock = threading.Lock()
+        self._load_directory()
+        self.merge_identity(self.identity())
 
-    def fetch_peer_public_key(self):
-        """Public-key exchange: ask the peer for its PUBLIC key (private keys never travel)."""
-        status, body = self.peer_request("GET", "/public-key")
+        self.blockchain = Blockchain(os.path.join(data_dir, "blockchain.json"), lambda: self.teacher_id)
+        self.peer_status = {url: {"url": url, "online": False} for url in peers}
+        self._cache = {}
+
+    # ---------------------------------------------------------- identity and directory
+    def identity(self):
+        return {"node_id": self.node_id, "role": self.role, "name": self.name, "url": self.url,
+                "public_key": public_key_to_pem(self.public_key)}
+
+    @property
+    def teacher_id(self):
+        for ident in self.directory.values():
+            if ident["role"] == "teacher":
+                return ident["node_id"]
+        return None
+
+    def actors(self, role):
+        return [i for i in self.directory.values() if i["role"] == role]
+
+    def public_key_of(self, node_id):
+        return load_public_key(self.directory[node_id]["public_key"])
+
+    def _load_directory(self):
         try:
-            if status != 200:
-                raise ValueError(f"HTTP {status}")
-            key = load_public_key(body.get("public_key", ""))
-            new_id = node_id_for(key)
-            if self.peer_node_id and new_id != self.peer_node_id:
-                log(f"WARNING: the peer's public key changed ({self.peer_node_id} -> {new_id})")
-            if new_id != self.peer_node_id:
-                log(f"Key exchange: stored the public key of peer {new_id}")
-            self._set_peer_key(key)
-        except Exception as e:
-            raise PeerUnavailable(f"the peer did not provide a usable public key ({e})") from None
+            with open(self.directory_path, encoding="utf-8") as f:
+                for ident in json.load(f):
+                    self.merge_identity(ident, save=False)
+        except (OSError, ValueError):
+            pass
+
+    def merge_identity(self, ident, save=True):
+        """Add an actor's PUBLIC identity. The node_id must match the public key, and
+        the first teacher seen is pinned (another 'teacher' key is ignored)."""
+        try:
+            if ident["role"] not in ROLES or not isinstance(ident["name"], str):
+                return False
+            key = load_public_key(ident["public_key"])
+            if node_id_for(key) != ident["node_id"]:
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+        with self._dir_lock:
+            if ident["role"] == "teacher" and self.teacher_id not in (None, ident["node_id"]):
+                return False
+            old = self.directory.get(ident["node_id"])
+            clean = {k: ident[k] for k in ("node_id", "role", "name", "url", "public_key")}
+            if old == clean:
+                return False
+            self.directory[ident["node_id"]] = clean
+            if save:
+                with open(self.directory_path, "w", encoding="utf-8") as f:
+                    json.dump(list(self.directory.values()), f, indent=2)
+        if not old:
+            log(f"Directory: learned the public key of {clean['role']} '{clean['name']}' ({clean['node_id']})")
+        return True
 
     # ---------------------------------------------------------- peer HTTP
-    def peer_request(self, method, path, payload=None, timeout=3):
-        """Send a JSON request to the peer. Returns (status, dict) or raises PeerUnavailable."""
-        host = f"[{self.peer}]" if ":" in self.peer else self.peer
+    def peer_request(self, url, method, path, payload=None, timeout=2):
         data = None if payload is None else json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(f"http://{host}:{self.peer_port}{path}", data=data,
-                                     method=method, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
         try:
-            with NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            with NO_PROXY_OPENER.open(req, timeout=timeout * PEER_TIMEOUT_SCALE) as resp:
                 status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as e:     # the peer answered, with an error code
+        except urllib.error.HTTPError as e:
             status, raw = e.code, e.read()
         except (urllib.error.URLError, OSError) as e:
-            raise PeerUnavailable(f"peer {self.peer}:{self.peer_port} is unreachable ({e})") from None
+            raise PeerUnavailable(str(e)) from None
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
         except ValueError:
             body = {}
-        return status, (body if isinstance(body, dict) else {})
+        return status, body
 
     def network_tick(self):
-        """Runs at start-up and then every few seconds: check the peer, exchange
-        public keys, and catch up on missing blocks."""
-        try:
-            status, info = self.peer_request("GET", "/health", timeout=2)
-            if status != 200:
-                raise PeerUnavailable(f"HTTP {status}")
-        except PeerUnavailable:
-            if self.peer_online:
-                log("Peer went OFFLINE")
-            self.peer_online = False
-            return
-        if not self.peer_online:
-            log(f"Peer {info.get('node_id')} ({info.get('role')}) is ONLINE")
-        self.peer_online, self.peer_info, self.peer_last_seen = True, info, time.time()
-        self.config_warning = self._check_peer_config(info)
-
-        if info.get("node_id") != self.peer_node_id:
+        """Every few seconds: check every peer, exchange public identities (gossip),
+        and adopt the longest valid chain if a peer has one."""
+        teacher_before = self.teacher_id
+        longer = []
+        length, _ = self.blockchain.tip()
+        for url in self.peers:
             try:
-                self.fetch_peer_public_key()
-            except PeerUnavailable as e:
-                log(f"Key exchange failed: {e}")
+                status, st = self.peer_request(url, "GET", "/status", timeout=1.5)
+                if status != 200:
+                    raise PeerUnavailable(f"HTTP {status}")
+                _, directory = self.peer_request(url, "GET", "/directory", timeout=1.5)
+            except PeerUnavailable:
+                if self.peer_status[url].get("online"):
+                    log(f"Peer {url} ({self.peer_status[url].get('name')}) went OFFLINE")
+                self.peer_status[url] = {"url": url, "online": False,
+                                         "role": self.peer_status[url].get("role"),
+                                         "name": self.peer_status[url].get("name")}
+                continue
+            if not self.peer_status[url].get("online"):
+                log(f"Peer {url} ({st.get('name')}, {st.get('role')}) is ONLINE")
+            self.peer_status[url] = {"url": url, "online": True, "role": st.get("role"), "name": st.get("name"),
+                                     "chain_length": st.get("chain_length"), "chain_valid": st.get("chain_valid")}
+            for ident in directory.get("actors", []):
+                self.merge_identity(ident)
+            if st.get("chain_valid") and isinstance(st.get("chain_length"), int) and st["chain_length"] > length:
+                longer.append(url)
+        if teacher_before is None and self.teacher_id is not None:
+            self.blockchain.revalidate()
+        if longer and self.blockchain.valid:
+            self.sync_with_peers(longer)
 
-        # Only auto-sync when OUR chain is valid. An invalid (tampered) local chain
-        # stays visible on the page until someone clicks "Repair from peer".
-        length, last_hash = self.blockchain.tip()
-        peer_length = info.get("chain_length")
-        if (self.blockchain.valid and info.get("chain_valid") and isinstance(peer_length, int)
-                and (peer_length, info.get("last_hash")) != (length, last_hash)):
-            if not self.is_leader or peer_length > length:
-                self.sync_from_peer()
-
-    def _check_peer_config(self, info):
-        reported = (info.get("host"), info.get("port"), info.get("peer"), info.get("peer_port"))
-        if reported == (self.peer, self.peer_port, self.host, self.port):
-            return None
-        return (f"Configuration mismatch: the peer runs with --host {reported[0]} --port {reported[1]} "
-                f"--peer {reported[2]} --peer-port {reported[3]}, but it should run with --host {self.peer} "
-                f"--port {self.peer_port} --peer {self.host} --peer-port {self.port}.")
-
-    def sync_from_peer(self, verbose=False):
-        """synchronize_chain() with the peer's chain. Returns (ok, message)."""
-        try:
-            status, body = self.peer_request("GET", "/chain", timeout=5)
-        except PeerUnavailable as e:
-            return False, str(e)
-        if status != 200 or not isinstance(body.get("chain"), list):
-            return False, "the peer did not return a blockchain"
-        ok, changed, message = self.blockchain.synchronize_chain(body["chain"], authoritative=not self.is_leader)
+    def sync_with_peers(self, urls=None, verbose=False):
+        """Consensus: download the chains, keep the LONGEST VALID one. Returns (changed, message)."""
+        best = None
+        for url in urls or self.peers:
+            try:
+                status, body = self.peer_request(url, "GET", "/chain", timeout=4)
+            except PeerUnavailable:
+                continue
+            chain = body.get("chain")
+            if status == 200 and isinstance(chain, list) and (best is None or len(chain) > len(best)):
+                if self.blockchain.validate(chain)[0]:
+                    best = chain
+        if best is None:
+            return False, "no peer has a valid chain to offer (are the other nodes online?)"
+        changed, message = self.blockchain.adopt_if_better(best)
         if changed or verbose:
-            log(f"Sync with peer: {message}")
-        return ok, message
+            log(f"Sync: {message}")
+        return changed, message
 
-    def broadcast_block(self, block):
-        """Leader -> follower: push the new block. False if the follower is offline
-        (it will download the block later during its periodic sync)."""
+    def broadcast(self, block):
+        reached = []
+        for url in self.peers:
+            try:
+                status, _ = self.peer_request(url, "POST", "/receive-block", {"block": block}, timeout=3)
+                if status == 200:
+                    reached.append(url)
+            except PeerUnavailable:
+                pass
+        return reached
+
+    # ---------------------------------------------------------- publishing (teacher only)
+    def publish_grade(self, student_id, course, grade):
+        if self.role != "teacher":
+            raise AppError("Only the teacher can publish grades.", 403)
+        student = self.directory.get(student_id)
+        if not student or student["role"] != "student":
+            raise AppError("Unknown student: start that student's node so its public key is known.")
+        course = " ".join(str(course or "").split())
+        if not course or len(course) > 60:
+            raise AppError("Enter a course name (max 60 characters).")
         try:
-            status, body = self.peer_request("POST", "/receive-block", {"block": block}, timeout=3)
-        except PeerUnavailable:
-            return False
-        if status != 200:
-            log(f"Follower refused block {block['index']}: {body.get('error')}")
-        return status == 200
+            value = float(grade)
+        except (TypeError, ValueError):
+            raise AppError("The grade must be a number.") from None
+        if not 0 <= value <= 20:
+            raise AppError("The grade must be between 0 and 20.")
+        grade_text = f"{value:g}/20"
+        registrars, deans = self.actors("registrar"), self.actors("dean")
+        if not registrars or not deans:
+            raise AppError("The registrar's and the dean's public keys are needed: start their nodes first.", 503)
 
-    # ---------------------------------------------------------- voting
-    def decrypt_vote(self, block):
-        """Open one block's envelope with THIS node's private key. Cached by block
-        hash: the hash covers the ciphertext, so the cache can never be stale."""
-        block_hash = block.get("hash") if isinstance(block, dict) else None
-        if not isinstance(block_hash, str):
-            block_hash = None
-        if block_hash in self._decrypted:
-            return self._decrypted[block_hash]
-        try:
-            vote = parse_vote(open_envelope(block["encrypted_vote"], self.node_id, self.private_key))
-        except (EnvelopeError, VoteError, KeyError, TypeError):
-            vote = None
-        if block_hash:
-            self._decrypted[block_hash] = vote
-        return vote
-
-    def record_vote(self, vote):
-        """LEADER ONLY: duplicate check, then encrypt for both nodes, add the block, broadcast."""
-        if self.peer_public_key is None:
-            raise VoteError("The follower's public key is not known yet. Start the other "
-                            "computer once so the nodes can exchange public keys.", 503)
-        with self.blockchain.lock:   # the same lock protects the check AND the append
+        self.sync_with_peers()            # build on the latest chain (avoid forks)
+        record_id = record_id_for(student["name"], course)
+        with self.blockchain.lock:
             if not self.blockchain.valid:
-                raise VoteError("The leader's blockchain is invalid; repair it before voting.", 409)
-            key = voter_key(vote)
-            for block in self.blockchain.chain[1:]:
-                existing = self.decrypt_vote(block)
-                if existing and voter_key(existing) == key:
-                    raise VoteError(f"Duplicate vote: {vote['first_name']} {vote['last_name']} "
-                                    "has already voted.", 409)
-            envelope = create_envelope(json.dumps(vote), {self.node_id: self.public_key,
-                                                          self.peer_node_id: self.peer_public_key})
-            block = self.blockchain.new_block(envelope)
+                raise AppError("The teacher's blockchain is invalid; repair it first.", 409)
+            if record_id in self.blockchain.record_ids():
+                raise AppError(f"{student['name']} already has a grade in {course}: "
+                               "a published grade cannot be replaced.", 409)
+            me = {self.node_id: self.public_key}
+            st = {student_id: self.public_key_of(student_id)}
+            reg = {r["node_id"]: self.public_key_of(r["node_id"]) for r in registrars}
+            dean = {d["node_id"]: self.public_key_of(d["node_id"]) for d in deans}
+            info = create_envelope(canonical({"student": student["name"], "course": course}), {**me, **st, **reg, **dean})
+            secret = create_envelope(canonical({"student": student["name"], "course": course, "grade": grade_text}),
+                                     {**me, **st, **reg})
+            tx = {"type": "GRADE", "record_id": record_id, "info": info, "grade": secret,
+                  "author_id": self.node_id, "author_name": self.name,
+                  "author_public_key": public_key_to_pem(self.public_key), "published_at": now_iso()}
+            tx["signature"] = sign(self.private_key, canonical(tx))
+            started = time.time()
+            last = self.blockchain.chain[-1]
+            block = mine_block(len(self.blockchain.chain), now_iso(), [tx], last["hash"])
+            seconds = time.time() - started
             ok, message = self.blockchain.add_block(block)
             if not ok:
-                raise VoteError(f"Could not add the block: {message}", 500)
-        log(f"Vote recorded in block {block['index']}")
-        replicated = self.broadcast_block(block)   # outside the lock: network can be slow
-        return {"ok": True, "block_index": block["index"], "block": block, "replicated": replicated,
-                "message": f"Vote recorded in block #{block['index']}"
-                           + ("" if replicated else " (follower offline: it will catch up later)")}
+                raise AppError(f"Could not add the block: {message}", 500)
+        log(f"Published {student['name']} / {course}: block {block['index']} mined "
+            f"(nonce {block['nonce']}, {seconds:.2f} s)")
+        reached = self.broadcast(block)
+        return {"ok": True, "block_index": block["index"], "nonce": block["nonce"], "hash": block["hash"],
+                "mining_seconds": round(seconds, 2), "broadcast_to": len(reached), "peers": len(self.peers),
+                "message": f"Grade published in block #{block['index']} (proof of work: nonce {block['nonce']}, "
+                           f"{seconds:.2f} s) and broadcast to {len(reached)}/{len(self.peers)} nodes."}
 
-    def forward_vote_to_leader(self, vote):
-        """FOLLOWER: re-encrypt the vote for the LEADER's public key and send it over Wi-Fi."""
-        unavailable = VoteError("Leader unavailable: vote rejected. Only the leader may add blocks, "
-                                "so the follower never creates a conflicting chain.", 503)
-        try:
-            if self.peer_public_key is None:
-                self.fetch_peer_public_key()
-            envelope = create_envelope(json.dumps(vote), {self.peer_node_id: self.peer_public_key})
-            status, body = self.peer_request("POST", "/forward-vote", {"envelope": envelope}, timeout=10)
-        except PeerUnavailable:
-            raise unavailable from None
-        if status != 200:
-            raise VoteError(body.get("error", f"the leader answered HTTP {status}"), status)
-        if isinstance(body.get("block"), dict):
-            self.blockchain.add_block(body["block"])   # usually already received via /receive-block
-        body["message"] = f"Vote forwarded to the leader and recorded in block #{body.get('block_index')}"
-        return body
+    # ---------------------------------------------------------- what THIS actor can see
+    def _open(self, block_hash, which, env):
+        key = (block_hash, which)
+        if key not in self._cache:
+            try:
+                self._cache[key] = json.loads(open_envelope(env, self.node_id, self.private_key))
+            except (EnvelopeError, ValueError):
+                self._cache[key] = None
+        return self._cache[key]
 
-    def count_votes(self):
-        """HOW COUNTING WORKS: no plaintext tally is stored anywhere. Every time,
-        each block (except genesis) is decrypted with this node's private key and
-        its candidate counted. Both nodes hold the same blocks and can both
-        decrypt them, so both compute the same result. None if the chain is invalid."""
+    def records(self):
+        """Every grade record of the chain, as THIS node can read it. Access control is
+        cryptographic: a field is shown only if this actor's private key opens it."""
         with self.blockchain.lock:
             if not self.blockchain.valid:
                 return None
             chain = list(self.blockchain.chain)
-        counts = {c: 0 for c in CANDIDATES}
-        undecryptable = 0
+        out = []
         for block in chain[1:]:
-            vote = self.decrypt_vote(block)
-            if vote:
-                counts[vote["candidate"]] += 1
-            else:
-                undecryptable += 1
-        return counts, undecryptable
+            for tx in block["transactions"]:
+                info = self._open(block["hash"], "info", tx["info"])
+                secret = self._open(block["hash"], "grade", tx["grade"])
+                out.append({
+                    "block": block["index"], "published_at": tx["published_at"], "author": tx["author_name"],
+                    "signature_ok": True,   # the chain is valid, so every signature was verified
+                    "student": info and info.get("student"), "course": info and info.get("course"),
+                    "grade": secret and secret.get("grade"),
+                    "info_cipher": tx["info"]["donnees"][:28] + "...", "grade_cipher": tx["grade"]["donnees"][:28] + "...",
+                    "own": bool(secret) and self.role == "student",
+                })
+        return out
 
 
 # =====================================================================
-# 4. FLASK API
+# 5. FLASK API
 # =====================================================================
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 1_000_000
-node = None   # created in main()
+app.config["MAX_CONTENT_LENGTH"] = 2_000_000
+node = None
 
 
 def error(status, message):
@@ -675,20 +701,6 @@ def error(status, message):
 def json_body():
     data = request.get_json(silent=True)
     return data if isinstance(data, dict) else {}
-
-
-def same_ip(a, b):
-    try:
-        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
-    except ValueError:
-        return False
-
-
-def from_this_computer():
-    try:
-        return ipaddress.ip_address(request.remote_addr).is_loopback
-    except ValueError:
-        return False
 
 
 @app.errorhandler(HTTPException)
@@ -707,74 +719,28 @@ def index():
     return render_template("index.html")
 
 
-@app.get("/health")
-def health():
+@app.get("/identity")
+def identity():
+    return jsonify(node.identity())
+
+
+@app.get("/directory")
+def directory():
+    return jsonify({"actors": list(node.directory.values())})
+
+
+@app.get("/status")
+def status():
     length, last_hash = node.blockchain.tip()
-    peer = node.peer_info if node.peer_online else {}
     return jsonify({
-        "ok": True, "node_id": node.node_id, "role": node.role,
-        "host": node.host, "port": node.port, "peer": node.peer, "peer_port": node.peer_port,
-        "chain_length": length, "last_hash": last_hash,
+        "ok": True, "node_id": node.node_id, "role": node.role, "name": node.name, "url": node.url,
+        "port": node.port, "chain_length": length, "last_hash": last_hash,
         "chain_valid": node.blockchain.valid, "chain_status": node.blockchain.status,
-        "candidates": CANDIDATES,
-        "peer_online": node.peer_online, "peer_node_id": node.peer_node_id,
-        "peer_role": peer.get("role"), "peer_chain_length": peer.get("chain_length"),
-        "peer_last_hash": peer.get("last_hash"), "peer_chain_valid": peer.get("chain_valid"),
-        "peer_last_seen_seconds": (None if node.peer_last_seen is None
-                                   else round(time.time() - node.peer_last_seen, 1)),
-        "config_warning": node.config_warning,
+        "difficulty": DIFFICULTY, "teacher_known": node.teacher_id is not None,
+        "students": [{"node_id": s["node_id"], "name": s["name"]} for s in node.actors("student")],
+        "peers": list(node.peer_status.values()),
+        "server_time": now_iso(),
     })
-
-
-@app.get("/public-key")
-def public_key():
-    return jsonify({"node_id": node.node_id, "public_key": public_key_to_pem(node.public_key)})
-
-
-@app.post("/vote")
-def vote():
-    """The browser sends the vote already encrypted (Web Crypto) for THIS node's public key."""
-    try:
-        vote = parse_vote(open_envelope(json_body().get("envelope"), node.node_id, node.private_key))
-        result = node.record_vote(vote) if node.is_leader else node.forward_vote_to_leader(vote)
-    except EnvelopeError as e:
-        return error(400, f"Invalid encrypted envelope: {e}")
-    except VoteError as e:
-        return error(e.status, str(e))
-    return jsonify(result)
-
-
-@app.post("/forward-vote")
-def forward_vote():
-    """Internal: the follower forwards a vote encrypted for the leader's public key."""
-    if not node.is_leader:
-        return error(409, "This node is not the leader")
-    if not same_ip(request.remote_addr, node.peer):
-        return error(403, "Only the peer node may forward votes")
-    try:
-        vote = parse_vote(open_envelope(json_body().get("envelope"), node.node_id, node.private_key))
-        return jsonify(node.record_vote(vote))
-    except EnvelopeError as e:
-        return error(400, f"Invalid encrypted envelope: {e}")
-    except VoteError as e:
-        return error(e.status, str(e))
-
-
-@app.post("/receive-block")
-def receive_block():
-    """Internal: the leader pushes a new block; the follower validates it before storing."""
-    if node.is_leader:
-        return error(409, "The leader does not accept blocks from other nodes")
-    if not same_ip(request.remote_addr, node.peer):
-        return error(403, "Blocks are only accepted from the leader")
-    block = json_body().get("block")
-    ok, message = node.blockchain.add_block(block)
-    if not ok:
-        if "missing blocks" in message:   # we missed some: download the leader's chain
-            threading.Thread(target=node.sync_from_peer, daemon=True).start()
-        return error(400, message)
-    log(f"Received from leader: {message}")
-    return jsonify({"ok": True, "message": message})
 
 
 @app.get("/chain")
@@ -783,146 +749,148 @@ def chain():
     return jsonify({"length": len(blocks), "chain": blocks})
 
 
+@app.get("/records")
+def records():
+    rows = node.records()
+    if rows is None:
+        return error(409, "The blockchain of this node is invalid: data cannot be trusted. Click 'Validate & repair'.")
+    return jsonify({"ok": True, "role": node.role, "name": node.name, "records": rows})
+
+
+@app.post("/publish")
+def publish():
+    data = json_body()
+    try:
+        return jsonify(node.publish_grade(data.get("student_id"), data.get("course"), data.get("grade")))
+    except AppError as e:
+        return error(e.status, str(e))
+
+
+@app.post("/receive-block")
+def receive_block():
+    """A block broadcast by the teacher: fully validated (hash, PoW, signature, rule) before storing."""
+    block = json_body().get("block")
+    ok, message = node.blockchain.add_block(block)
+    if not ok:
+        if "missing blocks" in message or "conflicting" in message:
+            threading.Thread(target=node.sync_with_peers, daemon=True).start()
+        log(f"Refused a received block: {message}")
+        return error(400, message)
+    log(f"Received from the network: {message}")
+    return jsonify({"ok": True, "message": message})
+
+
 @app.get("/validate")
 def validate():
-    """Re-read blockchain.json and validate it. With ?repair=1, an invalid chain is
-    replaced by the peer's copy - but only after the peer's chain passes the same
-    validation (synchronize_chain never accepts an invalid chain)."""
+    """Re-read blockchain.json and validate it; with ?repair=1 an invalid chain is
+    replaced by the longest VALID chain found on the other nodes."""
     valid, message = node.blockchain.reload_from_disk()
     result = {"valid": valid, "message": message}
     if not valid and request.args.get("repair") == "1":
-        log(f"Integrity check FAILED ({message}) - repairing from the peer")
-        repaired, repair_message = node.sync_from_peer(verbose=True)
+        log(f"Integrity check FAILED ({message}) - repairing from the other nodes")
+        repaired, repair_message = node.sync_with_peers(verbose=True)
         result.update(problem=message, repaired=repaired, repair_message=repair_message,
                       valid=node.blockchain.valid, message=node.blockchain.status)
     result["length"] = node.blockchain.tip()[0]
     return jsonify(result)
 
 
+@app.get("/sync")
+def sync():
+    changed, message = node.sync_with_peers(verbose=True)
+    return jsonify({"ok": True, "changed": changed, "message": message, "length": node.blockchain.tip()[0]})
+
+
 @app.post("/tamper")
 def tamper():
-    """CLASSROOM DEMO ONLY: simulate an attacker who edits this node's stored
-    blockchain file. Writes the edited block straight to blockchain.json, with no
-    validation, exactly like editing the file in Notepad. Only from this computer."""
-    if not from_this_computer():
-        return error(403, "Editing blocks only works on the node's own computer (http://127.0.0.1:PORT)")
+    """INTEGRITY DEMO ONLY: overwrite one stored block of THIS node, like editing the file by hand."""
     data = json_body()
     index, block = data.get("index"), data.get("block")
-    if type(index) is not int:
-        return error(400, "index must be an integer")
+    if type(index) is not int or not isinstance(block, dict):
+        return error(400, "index (integer) and block (object) are required")
     with node.blockchain.lock:
         chain = node.blockchain.chain
         if not 0 <= index < len(chain):
             return error(404, f"No block #{index}")
-        if data.get("recalculate_hash"):   # a "smarter" attacker also fixes the block's own hash
-            try:
-                block["hash"] = Blockchain.calculate_hash(block)
-            except (KeyError, TypeError):
-                return error(400, "cannot recalculate the hash: the block is missing fields")
+        try:
+            if data.get("remine"):            # attacker even redoes the proof of work
+                mined = mine_block(block["index"], block["timestamp"], block["transactions"], block["previous_hash"])
+                block["nonce"], block["hash"] = mined["nonce"], mined["hash"]
+            elif data.get("recalculate_hash"):
+                block["hash"] = calculate_hash(block)
+        except (KeyError, TypeError):
+            return error(400, "cannot recompute: the block is missing fields")
         chain[index] = block
         node.blockchain.save()
-        valid, message = node.blockchain.validate_chain(chain)
+        valid, message = node.blockchain.validate(chain)
         node.blockchain.valid, node.blockchain.status = valid, message
-    log(f"TAMPER DEMO: block {index} was edited by hand -> {message}")
+    log(f"TAMPER DEMO: block {index} edited by hand -> {message}")
     return jsonify({"ok": True, "valid": valid, "message": message})
 
 
-@app.get("/results")
-def results():
-    counted = node.count_votes()
-    if counted is None:
-        return error(409, "The blockchain is invalid, so the results cannot be trusted. "
-                          "Repair it from the peer first.")
-    counts, undecryptable = counted
-    return jsonify({"ok": True, "decrypted_by": node.node_id, "total": sum(counts.values()),
-                    "undecryptable": undecryptable,
-                    "results": [{"candidate": c, "votes": counts[c]} for c in CANDIDATES]})
-
-
-@app.get("/sync")
-def sync():
-    ok, message = node.sync_from_peer(verbose=True)
-    if not ok:
-        return error(502, f"Synchronization failed: {message}")
-    return jsonify({"ok": True, "message": message, "length": node.blockchain.tip()[0]})
-
-
-@app.get("/decrypt/<int:index>")
-def decrypt(index):
-    """Classroom demo: open one envelope step by step with THIS node's private key.
-    Only answers requests made on this computer (http://127.0.0.1 / localhost)."""
-    if not from_this_computer():
-        return error(403, "The decryption demo only works on the node's own computer (http://127.0.0.1:PORT)")
-    blocks = node.blockchain.get_chain()
-    if not 1 <= index < len(blocks) or not isinstance(blocks[index], dict):
-        return error(404, f"No vote block #{index}")
-    envelope = blocks[index].get("encrypted_vote")
-    if not envelope_is_well_formed(envelope) or node.node_id not in envelope["cles"]:
-        return error(400, f"Block #{index} has no key for {node.node_id}")
-    try:
-        aes_key = node.private_key.decrypt(b64d(envelope["cles"][node.node_id]), OAEP)
-        plaintext = AESGCM(aes_key).decrypt(b64d(envelope["nonce"]), b64d(envelope["donnees"]), None)
-        vote_json = json.loads(plaintext)
-    except InvalidTag:
-        return error(400, "AES-GCM authentication failed: the encrypted data was modified")
-    except ValueError as e:
-        return error(400, f"Decryption failed: {e}")
-    return jsonify({
-        "block": index,
-        "decrypted_by": node.node_id,
-        "recipients_in_envelope": sorted(envelope["cles"]),
-        "step_1_rsa": {"encrypted_aes_key": envelope["cles"][node.node_id][:48] + "...",
-                       "recovered_aes_key_hex": aes_key.hex(),
-                       "explanation": "RSA-OAEP: our PRIVATE key unwraps the 256-bit AES session key"},
-        "step_2_aes": {"nonce": envelope["nonce"], "ciphertext": envelope["donnees"][:48] + "...",
-                       "explanation": "AES-256-GCM: the session key decrypts and authenticates the vote"},
-        "plaintext_vote": vote_json,
-    })
-
-
 # =====================================================================
-# 5. START-UP
+# 6. START-UP
 # =====================================================================
 def background_loop():
     while True:
         time.sleep(SYNC_INTERVAL_SECONDS)
         try:
             node.network_tick()
-        except Exception as e:   # never let the sync thread die
-            log(f"Background sync error: {e}")
+        except Exception as e:
+            log(f"Background sync error: {e!r}")
 
 
 def main():
     global node
-    parser = argparse.ArgumentParser(description="Educational two-node blockchain voting app")
-    parser.add_argument("--host", required=True, help="this computer's IPv4 address, e.g. 192.168.1.10")
-    parser.add_argument("--peer", required=True, help="the other computer's IPv4 address")
-    parser.add_argument("--port", type=int, default=5000, help="this node's port (default 5000)")
-    parser.add_argument("--peer-port", type=int, default=5000, help="the peer's port (default 5000)")
-    parser.add_argument("--data-dir", help="where keys and blockchain.json live (default: node_data_<port>)")
+    # Every option can also come from an environment variable, so the same
+    # command ("python app.py") runs on a hosting service such as Render.
+    env = os.environ.get
+    parser = argparse.ArgumentParser(description="Grades DApp node")
+    parser.add_argument("--port", type=int, default=int(env("PORT", 0)) or None,
+                        help="listening port (env PORT)")
+    parser.add_argument("--role", default=env("NODE_ROLE"), choices=ROLES, help="env NODE_ROLE")
+    parser.add_argument("--name", default=env("NODE_NAME"), help="actor's full name, e.g. \"Sami\" (env NODE_NAME)")
+    parser.add_argument("--host", default=env("HOST", "127.0.0.1"), help="0.0.0.0 to accept remote peers (env HOST)")
+    parser.add_argument("--peers", default=env("PEERS", DEFAULT_PORTS),
+                        help="comma list of peer ports, host:port or full URLs "
+                             "(https://x.onrender.com); this node itself is skipped (env PEERS)")
+    parser.add_argument("--public-url", default=env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL"),
+                        help="URL other nodes use to reach this one (env PUBLIC_URL; set by Render automatically)")
+    parser.add_argument("--data-dir", default=env("DATA_DIR"))
     args = parser.parse_args()
-    data_dir = args.data_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                             f"node_data_{args.port}")
+    for option, variable in (("port", "PORT"), ("role", "NODE_ROLE"), ("name", "NODE_NAME")):
+        if not getattr(args, option):
+            parser.error(f"--{option} is required (or set the {variable} environment variable)")
+    if args.role not in ROLES:
+        parser.error(f"role must be one of {', '.join(ROLES)}")
+    public_url = (args.public_url or "").rstrip("/") or None
 
-    node = Node(args.host, args.port, args.peer, args.peer_port, data_dir)
-    print("=" * 66)
-    print(f" Node {node.node_id}  |  role: {node.role.upper()}")
-    print(f" This node : {args.host}:{args.port}      Peer: {args.peer}:{args.peer_port}")
-    print(f" Data      : {data_dir}")
-    print(f" Blockchain: {node.blockchain.status}")
-    print(f" Vote here : http://127.0.0.1:{args.port}   (open it on THIS computer)")
-    print(f" View only : http://{args.host}:{args.port}  (from any computer on the Wi-Fi)")
-    print("=" * 66, flush=True)
+    peers = []
+    for item in args.peers.split(","):
+        item = item.strip().rstrip("/")
+        if not item:
+            continue
+        if item.startswith(("http://", "https://")):
+            url = item
+        else:
+            host, _, port = item.rpartition(":")
+            url = f"http://{host or args.host}:{int(port)}"
+        if url not in (public_url, f"http://{args.host}:{args.port}") and url not in peers:
+            peers.append(url)
+    data_dir = args.data_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), f"grades_data_{args.port}")
 
-    node.network_tick()   # first contact: exchange public keys, catch up missing blocks
-    if not node.peer_online:
-        log(f"Peer offline - retrying every {SYNC_INTERVAL_SECONDS} s")
+    node = Node(args.host, args.port, args.role, args.name, peers, data_dir,
+                public_url=public_url, private_key_pem=env("NODE_PRIVATE_KEY"))
+    print("=" * 70)
+    print(f" {args.role.upper()}: {args.name}   ({node.node_id})")
+    print(f" Web interface : {node.url}")
+    print(f" Peers         : {', '.join(peers)}")
+    print(f" Blockchain    : {node.blockchain.status}")
+    print("=" * 70, flush=True)
+    node.network_tick()                       # learn identities, catch up with the longest chain
     threading.Thread(target=background_loop, daemon=True).start()
-
-    logging.getLogger("werkzeug").setLevel(logging.WARNING)   # hide one log line per request
-    # Listen on all interfaces so both http://127.0.0.1 (for voting) and the
-    # Wi-Fi address (for the peer node) reach this server.
-    app.run(host="0.0.0.0", port=args.port, threaded=True)
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    app.run(host=args.host, port=args.port, threaded=True)
 
 
 if __name__ == "__main__":

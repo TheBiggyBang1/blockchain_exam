@@ -1,0 +1,410 @@
+% =====================================================================
+%  EPI - Practical Exam 2026/2027 - Web3 DApp for student grades
+%  Student: Mehdi Handous      Teacher: Eng. BAHRI Ala Eddine
+%  Compile on Overleaf with pdfLaTeX. Upload this file AND the
+%  "screenshots" folder (keep the same relative path).
+% =====================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{screenshots/}}
+
+\definecolor{codebg}{RGB}{246,248,250}
+\definecolor{okgreen}{RGB}{22,128,61}
+\definecolor{badred}{RGB}{200,30,30}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{gray!40},
+  breaklines=true, breakatwhitespace=false,
+  columns=fullflexible, keepspaces=true,
+  showstringspaces=false, aboveskip=6pt, belowskip=6pt
+}
+
+\captionsetup{font=small, labelfont=bf}
+\setlist{itemsep=2pt, topsep=4pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{EPI -- Practical Exam Blockchain 2026/2027}
+\rhead{Mehdi Handous}
+\cfoot{\thepage}
+
+\newcommand{\shot}[3][\linewidth]{%
+  \begin{figure}[H]\centering
+  \includegraphics[width=#1]{#2}
+  \caption{#3}\label{fig:#2}
+  \end{figure}}
+
+% =====================================================================
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{1.5cm}
+{\Large EPI -- Practical Exam 2026/2027\par}
+\vspace{0.4cm}
+{\large Module: Blockchain\par}
+\vspace{2cm}
+{\huge\bfseries Web3 DApp for Student Grades Management\par}
+\vspace{0.6cm}
+{\Large Confidentiality \,--\, Integrity \,--\, Availability\par}
+\vspace{2.5cm}
+{\large \textbf{Student:} Mehdi Handous\par}
+\vspace{0.3cm}
+{\large \textbf{Teacher:} Eng. BAHRI Ala Eddine\par}
+\vspace{0.3cm}
+{\large \textbf{Date:} Saturday 12 December 2026\par}
+\vfill
+{\small Source code: \texttt{app.py}, \texttt{templates/index.html}, \texttt{start\_nodes.ps1},
+\texttt{attack\_forge.py}, \texttt{README.md}\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Context and actors}
+
+The goal is a decentralised application (DApp) that stores student grades on a
+blockchain replicated on several independent nodes. Each node has its own copy
+of the chain, its own RSA key pair and its own web interface. The application
+must guarantee the three security pillars: \textbf{confidentiality},
+\textbf{integrity} and \textbf{availability}.
+
+\begin{table}[H]\centering
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+\textbf{Port} & \textbf{Actor (name)} & \textbf{Role} & \textbf{What the actor can do / read}\\
+\midrule
+5000 & Eng. BAHRI Ala Eddine & Teacher   & Publishes grades (the only writer). Reads all grades.\\
+5001 & \textbf{Mehdi Handous} & Student  & Reads \emph{only his own} grades.\\
+5002 & Sami                  & Student   & Reads \emph{only his own} grades.\\
+5003 & Registrar             & Registrar & Reads \emph{all} grades in clear.\\
+5004 & Dean                  & Dean      & Sees the list (student, course) but \emph{not} the grade values.\\
+\bottomrule
+\end{tabularx}
+\caption{The five nodes (at least four were required). The student actor carries my full name.}
+\end{table}
+
+\paragraph{Business rules.}
+\begin{itemize}
+  \item One grade per student per course; a published grade can never be replaced.
+  \item Proof of work with difficulty 4 (every block hash starts with \texttt{0000}).
+  \item When chains diverge, every node adopts the \emph{longest valid chain}.
+\end{itemize}
+
+% =====================================================================
+\section{Architecture}
+
+\subsection{Technologies}
+\begin{itemize}
+  \item \textbf{Python 3 + Flask}: every node is the same program (\texttt{app.py}) started
+        with a different port, role and name. It exposes a REST API and a web page.
+  \item \textbf{cryptography} library: RSA-2048 (OAEP and PSS, SHA-256), AES-256-GCM, SHA-256.
+  \item \textbf{Storage}: each node writes its own \texttt{grades\_data\_<port>/} folder
+        (\texttt{blockchain.json}, \texttt{private\_key.pem}, \texttt{directory.json}).
+        Private keys never leave the node.
+\end{itemize}
+
+\subsection{Node identity and directory}
+Each node generates an RSA-2048 key pair at first start. Its identifier is
+$\texttt{node\_} \| \mathrm{SHA256}(\text{public key})[0..10]$, so an identifier cannot be
+claimed without owning the matching key. Nodes exchange their public identities
+(\texttt{/directory}); the first teacher identity learned is \emph{pinned}, so no other
+key can later pretend to be the teacher.
+
+\subsection{Transactions and blocks}
+A grade transaction contains:
+\begin{lstlisting}
+type               "GRADE"
+record_id          SHA-256("grade|" + student + "|" + course)   -> uniqueness check
+info               envelope {student, course}         readers: teacher, student, registrar, dean
+grade              envelope {student, course, grade}  readers: teacher, student, registrar
+author_id, author_name, author_public_key, published_at
+signature          RSA-PSS(SHA-256) of all the fields above, by the teacher's private key
+\end{lstlisting}
+
+A block contains \texttt{index}, \texttt{timestamp}, \texttt{transactions},
+\texttt{previous\_hash}, \texttt{nonce} and \texttt{hash}, with
+\[
+\texttt{hash} = \mathrm{SHA256}\big(\texttt{index}\,|\,\texttt{timestamp}\,|\,\texttt{previous\_hash}\,|\,\mathrm{SHA256}(\texttt{transactions})\,|\,\texttt{nonce}\big).
+\]
+\textbf{Proof of work:} the teacher's node tries $\texttt{nonce}=0,1,2,\dots$ until the hash
+starts with \texttt{0000} (about $16^4 = 65\,536$ attempts on average). The genesis block is
+mined from fixed content, so all nodes start from the identical block
+(nonce 46522, hash \texttt{000063c9\ldots}).
+
+\subsection{Publication flow}
+\begin{enumerate}
+  \item The teacher fills the form (student, course, grade) on node 5000.
+  \item The node checks the rule \emph{one grade per student per course} using \texttt{record\_id}.
+  \item It encrypts the two envelopes, signs the transaction, mines the block (PoW) and appends it.
+  \item It broadcasts the block to all peers (\texttt{POST /receive-block}). Each peer
+        \emph{re-validates everything} (hash, PoW, link, author, signature, uniqueness) before storing it.
+\end{enumerate}
+
+\subsection{How to run}
+\begin{lstlisting}
+pip install flask cryptography
+.\start_nodes.ps1 -FullName "Mehdi Handous"
+# or one node per terminal, e.g.
+python app.py --port 5000 --role teacher   --name "Eng. BAHRI Ala Eddine"
+python app.py --port 5001 --role student   --name "Mehdi Handous"
+python app.py --port 5002 --role student   --name "Sami"
+python app.py --port 5003 --role registrar --name "Registrar"
+python app.py --port 5004 --role dean      --name "Dean"
+\end{lstlisting}
+Each web page shows the role, the actor's name, the node id and a live clock
+(time and date), so every screenshot below is dated.
+
+\shot{01_teacher_published}{Teacher node (port 5000) after publishing two grades. The network
+table shows the five independent nodes online, each with 3 blocks (genesis + 2 grades).
+Every record is marked ``signature verified''.}
+
+% =====================================================================
+\section{Confidentiality}
+
+\subsection{Mechanism}
+Grades are never stored in clear on the blockchain. Every node holds the same
+ciphertext, but only authorised readers can decrypt it. We use \textbf{hybrid encryption}
+(the ``digital envelope''):
+\begin{enumerate}
+  \item A fresh random AES-256 key and nonce are generated for each envelope.
+  \item The data is encrypted with \textbf{AES-256-GCM} (fast, and authenticated:
+        a modified ciphertext cannot be decrypted).
+  \item The AES key is encrypted with the \textbf{RSA-OAEP} public key of
+        \emph{each authorised reader}, and stored in \texttt{cles\{node\_id: wrapped key\}}.
+  \item A reader opens the envelope with \emph{its own} RSA private key. Without an entry
+        in \texttt{cles}, there is no way to recover the AES key.
+\end{enumerate}
+Each grade uses two envelopes, which is how the dean can see the list without
+the values:
+
+\begin{table}[H]\centering
+\begin{tabular}{lcccc}
+\toprule
+Envelope & Teacher & Concerned student & Registrar & Dean / other student\\
+\midrule
+\texttt{info} = (student, course) & \textcolor{okgreen}{yes} & \textcolor{okgreen}{yes} & \textcolor{okgreen}{yes} & dean \textcolor{okgreen}{yes} / student \textcolor{badred}{no}\\
+\texttt{grade} = (student, course, grade) & \textcolor{okgreen}{yes} & \textcolor{okgreen}{yes} & \textcolor{okgreen}{yes} & \textcolor{badred}{no}\\
+\bottomrule
+\end{tabular}
+\caption{Readers of each envelope.}
+\end{table}
+
+\subsection{Evidence: the same record (block \#2, Sami / Blockchain / 14/20) seen by each actor}
+
+\shot{02_registrar_clear}{\textbf{Registrar} (port 5003, 09:20:18): block \#2 is readable
+in clear: \emph{Sami -- Blockchain -- 14/20}. The registrar is an authorised reader of every grade.}
+
+\shot{03_other_student_unreadable}{\textbf{The other student, Mehdi Handous} (port 5001, 09:20:29):
+the very same block \#2 is \textbf{unreadable}. Student, course and grade show a lock and only the
+ciphertext (\texttt{gvpY/89x\ldots}, \texttt{Qwmz8emJ\ldots}). Mehdi only reads his own grade (block \#1, 16/20).}
+
+\shot{04_dean_no_value}{\textbf{Dean} (port 5004, 09:20:30): the dean sees the list
+\emph{Sami -- Blockchain} but the grade is \textbf{unreadable / hidden}, because the dean is a reader of
+the \texttt{info} envelope only.}
+
+\shot{05_sami_own_grade}{\textbf{Sami} (port 5002, 09:20:31): Sami reads his own grade (block \#2, 14/20),
+while Mehdi's block \#1 is unreadable for him.}
+
+\subsection{Explanation}
+The four screenshots show the \emph{same} block with the \emph{same} ciphertext on four
+different nodes. Only the key used to open it differs. The registrar's RSA key is in the
+\texttt{cles} list of both envelopes, so it reads everything. Mehdi's key is not in the
+\texttt{cles} of Sami's envelopes, so the record is unreadable for him. The dean's key is in
+\texttt{info} but not in \texttt{grade}, so he sees who has a grade in which course, but not the value.
+Even an attacker who copies \texttt{blockchain.json} from any node gets only ciphertext.
+
+% =====================================================================
+\section{Integrity}
+
+\subsection{Mechanism}
+Every node validates the full chain at start, at every synchronisation, and before
+accepting any block. For each block it checks, in this order:
+\begin{enumerate}
+  \item \textbf{Hash}: the stored hash must equal the recalculated SHA-256 of the block content.
+  \item \textbf{Proof of work}: the hash must start with \texttt{0000}.
+  \item \textbf{Author}: \texttt{author\_id} must equal the id derived from \texttt{author\_public\_key}
+        (otherwise \emph{false author}), and must be the pinned teacher (otherwise \emph{not the teacher}).
+  \item \textbf{Digital signature}: the RSA-PSS signature of the teacher must verify on the
+        transaction fields. Any change in a grade, name, date or ciphertext breaks it.
+  \item \textbf{Uniqueness}: a \texttt{record\_id} (student, course) may appear only once in the chain,
+        so a published grade cannot be replaced.
+  \item \textbf{Link}: \texttt{previous\_hash} must equal the hash of the previous block.
+\end{enumerate}
+If a check fails, the node marks its chain \textbf{INVALID}, \emph{refuses to display or use
+its data}, and offers \emph{Validate \& repair}. The repair keeps a backup of the corrupted file
+and adopts the longest valid chain from its peers.
+
+To demonstrate this, the interface has an \emph{Edit} button on each block. It simulates an
+attacker who modifies the node's \texttt{blockchain.json} directly on disk.
+
+\subsection{Evidence 1: data modified in a block, then detection}
+
+\shot{06_integrity_edit_block}{Registrar node, 09:21:03: the attacker edits block \#2
+(Sami's grade) and changes the encrypted grade (\texttt{"donnees": "Qwmz\ldots"} becomes
+\texttt{"Rwmz\ldots"}, highlighted) without recalculating anything.}
+
+\shot{08_integrity_detected_chain}{09:21:28: \textbf{detected}. Block \#2 turns red:
+``stored hash does not match the recalculated SHA-256 hash (the block was modified)''. The chain is
+marked INVALID.}
+
+\shot{07_integrity_detected_top}{Same moment, top of the page: ``Integrity check failed \ldots This node refuses to
+use its data''. The \emph{All grades} table is empty: the registrar no longer trusts the modified copy.}
+
+\subsection{Evidence 2: a stronger attacker recalculates the hash and redoes the proof of work}
+
+\shot{09_integrity_remine_edit}{09:21:44: the attacker ticks ``also recalculate the block hash'' and
+``also redo the proof of work'' so that the hash is consistent and starts with \texttt{0000} again.}
+
+\shot{10_integrity_signature_detected}{Still \textbf{detected}: block \#2 now has a new valid-looking
+hash (\texttt{00009d72\ldots}, nonce 29516), but the node reports ``INVALID DIGITAL SIGNATURE: the grade was
+modified or forged after the teacher signed it''. Only the teacher's private key could produce a valid signature.}
+
+\shot{11_integrity_repaired}{09:21:56: \emph{Validate \& repair}: ``Problem found \ldots INVALID DIGITAL SIGNATURE''
+then ``Repaired: adopted the longest valid chain (local chain was invalid); now 3 blocks''. Block \#2 has its
+original hash \texttt{000028398f\ldots} and nonce 30250 again.}
+
+\subsection{Evidence 3: a published grade cannot be replaced}
+
+\shot{12_integrity_no_replace}{Teacher node, 09:22:14: the teacher tries to publish a new grade 20 for
+\emph{Sami / Blockchain}. It is refused: ``Sami already has a grade in Blockchain: a published grade cannot be
+replaced''. Every peer applies the same check on received blocks.}
+
+\subsection{Evidence 4: forged blocks and false author sent over the network}
+The script \texttt{attack\_forge.py} (included in the source) creates its own RSA key, builds a
+grade \emph{Mehdi Handous / Cryptography / 20/20}, \emph{mines a valid proof of work} and sends the block to the
+registrar node:
+\begin{lstlisting}
+Attack 1 - attacker claims to be the teacher (copies the teacher's id and name):
+  -> HTTP 400 {"error":"block refused: Block 4: author_id does not match the author's public key (false author)"}
+Attack 2 - attacker signs with its own key and its own (honest) id:
+  -> HTTP 400 {"error":"block refused: Block 4: published by Attacker (node_fd6a9debc6), who is not the teacher: refused"}
+\end{lstlisting}
+Registrar log (with date and time):
+\begin{lstlisting}
+[2026-12-12 09:24:18] Refused a received block: block refused: Block 4: author_id does not match the author's public key (false author)
+[2026-12-12 09:24:19] Refused a received block: block refused: Block 4: published by Attacker (node_fd6a9debc6), who is not the teacher: refused
+\end{lstlisting}
+A student node trying to publish through the API is also refused (HTTP 403, only the teacher can publish).
+
+\subsection{Explanation}
+\begin{table}[H]\centering
+\begin{tabularx}{\linewidth}{X X}
+\toprule
+\textbf{Attack} & \textbf{Detected by}\\
+\midrule
+Modify data in a block & Hash mismatch (SHA-256 recalculated)\\
+Modify data and recalculate the hash & Proof of work (hash no longer starts with 0000)\\
+Modify data, recalculate hash and redo PoW & Teacher's RSA-PSS digital signature\\
+Rebuild every following block & Signature again, and the honest peers hold a valid chain\\
+Forge a grade with another key, claiming to be the teacher & \texttt{author\_id} $\neq$ id of the public key (false author)\\
+Forge a grade with an honest but non-teacher identity & Author is not the pinned teacher\\
+Replace an existing grade & \texttt{record\_id} already present in the chain\\
+\bottomrule
+\end{tabularx}
+\caption{Every integrity attack is detected and refused.}
+\end{table}
+Hashing and proof of work make tampering visible and expensive. The digital signature makes it
+\emph{impossible} without the teacher's private key. Detection is local: the corrupted node stops
+using its data, while the other nodes keep the valid chain used for the repair.
+
+% =====================================================================
+\section{Availability}
+
+\subsection{Mechanism}
+\begin{itemize}
+  \item \textbf{Full replication}: each of the five nodes stores a complete copy of the chain and
+        serves its own web interface. There is no central server.
+  \item \textbf{Fault tolerance}: when a peer is offline, publication still works. The block is
+        broadcast to the reachable peers, and the offline node is simply marked \emph{offline}.
+  \item \textbf{Automatic synchronisation}: every 3 seconds each node polls its peers
+        (\texttt{/status}). If a peer has a longer chain, it downloads it, \emph{validates all of it} and
+        adopts it (\emph{longest valid chain} rule). A restarted node therefore catches up without manual action.
+\end{itemize}
+
+\subsection{Evidence}
+
+\shot{13_avail_dean_offline_publish}{09:23:02: the Dean node (port 5004) has been \textbf{stopped}
+(shown \emph{offline}). The teacher still publishes \emph{Mehdi Handous / Smart Contracts / 15/20}: block \#3,
+nonce 37999, ``broadcast to 3/4 nodes''. The four other nodes now have 4 blocks.}
+
+\shot{14_avail_other_node_works}{09:23:11: another node (student Mehdi Handous, port 5001) keeps working
+normally. It received block \#3 and shows the new grade 15/20, while 5004 is still offline.}
+
+The Dean node was then restarted with the same data folder (it still had only 3 blocks). Its log:
+\begin{lstlisting}
+ DEAN: Dean   (node_68f7d6d7e6)
+ Blockchain    : valid chain of 3 blocks (proof of work difficulty 4)
+[2026-12-12 09:23:18] Peer http://127.0.0.1:5000 (Eng. BAHRI Ala Eddine, teacher) is ONLINE
+[2026-12-12 09:23:18] Peer http://127.0.0.1:5001 (Mehdi Handous, student) is ONLINE
+[2026-12-12 09:23:18] Peer http://127.0.0.1:5002 (Sami, student) is ONLINE
+[2026-12-12 09:23:18] Peer http://127.0.0.1:5003 (Registrar, registrar) is ONLINE
+[2026-12-12 09:23:18] Sync: adopted the longest valid chain (1 new block(s)); now 4 blocks
+\end{lstlisting}
+
+\shot{15_avail_dean_restarted_synced}{09:23:24: the restarted Dean node has \textbf{retrieved the up-to-date chain}.
+It shows the record published while it was down (\emph{Mehdi Handous -- Smart Contracts}, value hidden as expected
+for the dean). All five nodes are online with 4 blocks.}
+
+\shot{16_avail_dean_chain_4_blocks}{09:23:33: the Dean's blockchain: valid chain of 4 blocks. Block \#3 has the same hash
+(\texttt{00007dea43\ldots}) as on the teacher's node.}
+
+\subsection{Explanation}
+Stopping one node does not stop the service: the other four nodes keep reading and writing,
+and each still holds the complete chain. When the stopped node comes back, the synchronisation
+loop compares chain lengths, downloads the longer chain, checks every block (hash, PoW,
+signature, uniqueness, links) and adopts it. The same rule resolves any divergence between
+nodes: the longest \emph{valid} chain wins. A longer but invalid chain is always refused.
+
+% =====================================================================
+\section{Summary of the requirements}
+\begin{table}[H]\centering
+\begin{tabularx}{\linewidth}{X l}
+\toprule
+\textbf{Requirement} & \textbf{Where}\\
+\midrule
+At least 4 nodes, different ports, own blockchain, web interface & 5 nodes, ports 5000--5004 (Fig.~\ref{fig:01_teacher_published})\\
+Teacher publishes; students see only their grade & Figs.~\ref{fig:03_other_student_unreadable}, \ref{fig:05_sami_own_grade}\\
+Registrar sees all grades; dean sees list without values & Figs.~\ref{fig:02_registrar_clear}, \ref{fig:04_dean_no_value}\\
+One grade per student per course, no replacement & Fig.~\ref{fig:12_integrity_no_replace}\\
+Proof of work, difficulty 4 & every hash starts with \texttt{0000}\\
+Longest valid chain on divergence & Figs.~\ref{fig:11_integrity_repaired}, \ref{fig:15_avail_dean_restarted_synced}\\
+Confidentiality & Section 3\\
+Integrity (modification, forging, false author) & Section 4\\
+Availability (node stopped, restart and resync) & Section 5\\
+Date/time on every screenshot, actor with my full name & live clock in the header; student ``Mehdi Handous''\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Limitations}
+\begin{itemize}
+  \item Educational prototype: nodes run on one machine (127.0.0.1). The same code runs on several
+        machines with \texttt{--host 0.0.0.0 --peers http://IP:PORT,\ldots}.
+  \item Communication is plain HTTP. Data stays confidential (it is encrypted end to end), but a
+        real deployment would add TLS.
+  \item Proof of work with difficulty 4 is fast on purpose (a fraction of a second). A real network
+        needs a much higher difficulty.
+  \item The teacher identity is pinned on first contact (trust on first use). A real system would
+        use certificates issued by the school.
+\end{itemize}
+
+\end{document}
